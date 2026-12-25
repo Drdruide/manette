@@ -1,11 +1,14 @@
 #!/bin/bash
 # Builds dist/blood/Manette.dmg, the file people download: the app and a way to the Applications
-# folder. Publishes nothing.
+# folder. And dist/blood/appcast.xml, where the apps already installed learn of this version: both go
+# in the GitHub release. Publishes nothing.
 #
 #   scripts/build-dmg.sh                     signed, not notarised: macOS warns whoever downloads it
 #   NOTARY=profile scripts/build-dmg.sh      sent to Apple, and stapled with its answer
+#   NOTES=file.md scripts/build-dmg.sh       with what is new, shown to who is offered the update
 #
-# The profile is the one given to `xcrun notarytool store-credentials`.
+# The profile is the one given to `xcrun notarytool store-credentials`. The key that signs the updates
+# is in the keychain, under the name "manette" (Sparkle's generate_keys --account manette).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -37,4 +40,14 @@ if [ -n "${NOTARY:-}" ]; then
   xcrun stapler staple "$DMG"
   spctl --assess --type open --context context:primary-signature --verbose "$DMG"
 fi
+
+# Signed last: notarising changes the file.
+VERSION="$(plutil -extract CFBundleShortVersionString raw "$FOLDER/Manette.app/Contents/Info.plist")"
+mkdir "$WORK/feed"
+cp "$DMG" "$WORK/feed/"
+[ -z "${NOTES:-}" ] || cp "$NOTES" "$WORK/feed/Manette.md"
+"$(scripts/sparkle.sh)/bin/generate_appcast" --account manette --embed-release-notes --maximum-deltas 0 \
+  --link https://manette.bensoussan-labs.com \
+  --download-url-prefix "https://github.com/Drdruide/manette/releases/download/v$VERSION/" "$WORK/feed"
+cp "$WORK/feed/appcast.xml" dist/blood/appcast.xml
 echo "Disk image: $DMG ($(du -h "$DMG" | cut -f1 | tr -d ' '))"

@@ -23,6 +23,7 @@ pub extern service AppKit {
     fn opens_at_login() -> i32 = "manette_opens_at_login"
     fn open_at_login(open: i32) -> i32 = "manette_open_at_login"
     fn open_page(address: [u8]) -> i32 = "manette_open_page"
+    fn version_menu() -> i32 = "manette_version_menu"
 }
 
 /// An app with a place in the Dock: one the user opened and can quit.

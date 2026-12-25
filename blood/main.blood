@@ -86,6 +86,7 @@ priv fn window(mut state: State, args: Vec<str>, orders: std.sync.Channel<Order>
     let still: Option<Still> = .None
     let still_on = state.tab
     let close_hides = !state.follows
+    let version_menu = !state.follows
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
     while runner.next(mut state, { s, mut sh => shell(s, mut sh) }, { _window, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, orders, readings) }) {
@@ -99,6 +100,7 @@ priv fn window(mut state: State, args: Vec<str>, orders: std.sync.Channel<Order>
             still_on = state.tab
         }
         close_hides = close_hides || AppKit.close_hides() == 1
+        version_menu = version_menu || AppKit.version_menu() == 1
         let .Some(file) = capture else {
             continue
         }

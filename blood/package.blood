@@ -1,6 +1,6 @@
 Package {
     name: "manette"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "manette.main"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
@@ -22,7 +22,7 @@ Package {
             "manette_*"
         ]
         macos: Link {
-            c_sources: ["mac/apps.m", "mac/machine.m"]
+            c_sources: ["mac/apps.m", "mac/machine.m", "mac/updates.m"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
             frameworks: ["AppKit", "Carbon", "IOKit", "ServiceManagement"]
         }

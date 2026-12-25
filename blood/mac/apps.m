@@ -71,17 +71,29 @@ int32_t manette_dark(void) {
     }
 }
 
-// Manette's window, when it is open and shows its three buttons: not in full screen.
-static NSWindow *manette_window(void) {
+// Manette's window, open or put away: the first one with a title bar. Those that come after it are
+// About's and Sparkle's.
+static NSWindow *manette_any_window(void) {
+    static __weak NSWindow *first = nil;
+    NSWindow *known = first;
+    if (known != nil) {
+        return known;
+    }
     for (NSWindow *window in NSApp.windows) {
-        BOOL titled = (window.styleMask & NSWindowStyleMaskTitled) != 0;
-        BOOL full_screen = (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
-        NSButton *last = [window standardWindowButton:NSWindowZoomButton];
-        if (window.visible && titled && !full_screen && last != nil && last.superview != nil && !last.hidden) {
+        if ((window.styleMask & NSWindowStyleMaskTitled) != 0) {
+            first = window;
             return window;
         }
     }
     return nil;
+}
+
+// Manette's window, when it is open and shows its three buttons: not in full screen.
+static NSWindow *manette_window(void) {
+    NSWindow *window = manette_any_window();
+    BOOL full_screen = (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    NSButton *last = [window standardWindowButton:NSWindowZoomButton];
+    return window.visible && !full_screen && last.superview != nil && !last.hidden ? window : nil;
 }
 
 // Where the three buttons of Manette's window are: the right edge of the last one and their
@@ -199,12 +211,8 @@ int32_t manette_seen(void) {
         char bytes[64];
         while (manette_waker[0] >= 0 && read(manette_waker[0], bytes, sizeof bytes) > 0) {
         }
-        for (NSWindow *window in NSApp.windows) {
-            if ((window.styleMask & NSWindowStyleMaskTitled) != 0) {
-                return (window.occlusionState & NSWindowOcclusionStateVisible) != 0 ? 1 : 0;
-            }
-        }
-        return 1;
+        NSWindow *window = manette_any_window();
+        return window == nil || (window.occlusionState & NSWindowOcclusionStateVisible) != 0 ? 1 : 0;
     }
 }
 
@@ -268,16 +276,6 @@ int32_t manette_keep_still(double width, double *left, double *top, double *heig
         *height = frame.size.height;
         return still.window == window ? 1 : 0;
     }
-}
-
-// Manette's window, open or put away.
-static NSWindow *manette_any_window(void) {
-    for (NSWindow *window in NSApp.windows) {
-        if ((window.styleMask & NSWindowStyleMaskTitled) != 0) {
-            return window;
-        }
-    }
-    return nil;
 }
 
 // Control-Shift-Escape, from any app: Manette comes in front, wherever it was left.

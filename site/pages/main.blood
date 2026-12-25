@@ -259,7 +259,7 @@ priv fn sitemap(pages: Vec<Page>) -> str {
 
 /// The site in one page of plain text, for the models that read it.
 priv fn summary(all: Vec<Guide>) -> str {
-    let text = "# Manette\n\n> ${TAGLINE}\n\nManette is a task manager for the Mac (${REQUIREMENTS}). One line for each app with what it uses, one sentence that says what is slowing the Mac down, and one button to end it. No account, no price, no connection to the internet.\n\n- Site: ${manette.SITE}/\n- Source: ${REPOSITORY}\n- Coming from Windows: ${manette.SITE}/task-manager-for-mac/\n\n## Processes of macOS, explained\n\n"
+    let text = "# Manette\n\n> ${TAGLINE}\n\nManette is a task manager for the Mac (${REQUIREMENTS}). One line for each app with what it uses, one sentence that says what is slowing the Mac down, and one button to end it. No account, no price, and nothing about your Mac leaves it.\n\n- Site: ${manette.SITE}/\n- Source: ${REPOSITORY}\n- Coming from Windows: ${manette.SITE}/task-manager-for-mac/\n\n## Processes of macOS, explained\n\n"
     for guide in all {
         if manette.explain(guide.name) is .Some(known) {
             text.push("- [${guide.name}](${manette.SITE}/process/${guide.name}/): ${known.text}\n")
