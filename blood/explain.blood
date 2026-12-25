@@ -1,0 +1,58 @@
+/// What the processes people wonder about are, in a sentence, for the card of their line. Each has its
+/// page on the site, one click away.
+namespace manette
+
+pub const SITE: str = "https://manette.bensoussan-labs.com"
+
+pub struct Explanation {
+    name: str
+    /// Who it belongs to, in the grey tag beside the name.
+    owner: str
+    text: str
+    /// Whether to worry, and whether it can be ended.
+    verdict: str
+}
+
+priv const ENDS: str = "Normal, it stops by itself"
+priv const STAYS: str = "Normal, can't be ended"
+
+/// `.None` for a process nobody wonders about.
+pub fn explain(name: str) -> Option<Explanation> {
+    let (owner, text, verdict) = match name {
+        "kernel_task" => ("macOS", "When your Mac runs hot, macOS keeps the processor busy on purpose, so the chip can cool down.", STAYS)
+        "WindowServer" => ("macOS", "Draws every window on your screens. It works harder with more displays, more open windows, and animations.", STAYS)
+        "mds_stores" => ("Spotlight", "Spotlight is indexing your files so you can search them. It calms down once it has caught up.", ENDS)
+        "mds" => ("Spotlight", "Spotlight's index. Busy after an update or when many files change at once.", ENDS)
+        "mdworker_shared" => ("Spotlight", "Reads new and changed files for Spotlight's index, a few at a time.", ENDS)
+        "backupd" => ("Time Machine", "Time Machine is backing up your Mac. It slows down when you use your Mac and speeds up when you don't.", ENDS)
+        "photoanalysisd" => ("Photos", "Photos recognises faces, places and things in your library. It works while your Mac is idle and plugged in.", ENDS)
+        "mediaanalysisd" => ("Photos", "Analyses photos and videos for search and Live Text. Busy for a while after you import many of them.", ENDS)
+        "bird" => ("iCloud", "Keeps iCloud Drive in sync. Busy while files upload or download.", ENDS)
+        "cloudd" => ("iCloud", "Syncs your apps' data with iCloud: notes, photos, passwords and more.", ENDS)
+        "fileproviderd" => ("macOS", "Serves files from iCloud Drive, Dropbox, Google Drive and OneDrive as you open them.", ENDS)
+        "softwareupdated" => ("macOS", "Downloads and prepares a macOS update.", ENDS)
+        "coreaudiod" => ("macOS", "Plays and records every sound on your Mac.", STAYS)
+        "launchd" => ("macOS", "The first process of your Mac: it starts and restarts every other one.", STAYS)
+        "syspolicyd" => ("macOS", "Checks that the apps you open are safe and signed by their developers.", STAYS)
+        "XprotectService" => ("macOS", "macOS's built-in protection against malware, checking files and apps.", STAYS)
+        "corespotlightd" => ("Spotlight", "Indexes what apps share with Spotlight: messages, mail, notes.", ENDS)
+        "logd" => ("macOS", "Writes the system's log. Busy when an app logs a lot.", STAYS)
+        _ => return .None
+    }
+    .Some(Explanation { name: name.clone(), owner, text, verdict })
+}
+
+/// The page of the site about a process it explains.
+pub fn page_of(name: str) -> str {
+    "${SITE}/process/${name}/"
+}
+
+test "explains the processes people wonder about" {
+    let .Some(kernel) = explain("kernel_task") else {
+        assert false
+        return
+    }
+    assert kernel.owner == "macOS" && kernel.verdict == "Normal, can't be ended"
+    assert explain("mds_stores") is .Some(_) && explain("logd") is .Some(_)
+    assert explain("Finder") is .None && explain("") is .None
+}

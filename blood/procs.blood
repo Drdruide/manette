@@ -1,0 +1,514 @@
+/// Every process: its parent, its executable, and since the last reading its share of the
+/// processor, its memory, its power and its disk.
+///
+/// macOS lets an app read the user's own processes in full (`proc_pid_rusage`: the clock Activity
+/// Monitor reads, the memory footprint it shows, the energy the chip measured). Of the others
+/// (root's, WindowServer's, the kernel) it gives the footprint and a rough clock, their ledger's,
+/// and the exact accounts of their coalition: the group macOS bills together, a daemon and what it
+/// starts, an app and its helpers. So what a coalition used, less what its own processes are known
+/// to have used, goes to its other processes, each in the proportion of its rough clock: exact for
+/// a daemon alone in its coalition, as most are, and for one doing all its coalition's work.
+///
+/// A coalition keeps the accounts of its processes once they are gone. What an app's processes
+/// used that came and went between two readings (a build's compilers) is no process's any more: it
+/// gets a line of its own, `SHORT_LIVED`. And a coalition alone knows the energy its graphics
+/// drew: it goes to its first process.
+namespace manette
+
+/// The process macOS gives to the kernel.
+pub const KERNEL_PID: i32 = 0
+
+/// The name of the line standing for the processes of a coalition gone since the last reading.
+pub const SHORT_LIVED: str = "Short-lived processes"
+
+pub struct Proc {
+    pid: i32
+    ppid: i32
+    /// The process macOS holds responsible for this one, when another: the app behind an XPC
+    /// service it asked for (Safari behind its web pages), as Activity Monitor groups them.
+    responsible: Option<i32> = .None
+    /// The executable's full path, or its name when macOS gives no more.
+    path: str = ""
+    /// The executable's name, as Activity Monitor shows it.
+    name: str
+    /// Share of the whole processor (every core), 0 to 1.
+    cpu: f64 = 0.0
+    /// Bytes: the footprint Activity Monitor shows.
+    memory: u64 = 0
+    /// Watts, as the chip measured them: the processor's, and for the first process of a coalition
+    /// the graphics' of them all. Estimated from the processor time where the chip does not measure.
+    power: f64 = 0.0
+    /// Bytes a second, in and out, over the network, as macOS counts them. `.None` until it has.
+    net: Option<f64> = .None
+    /// Bytes a second, read and written.
+    disk: f64 = 0.0
+    /// Whether it used the processor since the last reading, or may have. One that did not is as it
+    /// was: it has not become an application, for one.
+    ran: bool = true
+    /// One of the user's own processes: read in full, and the user may end it.
+    own: bool = false
+    /// Not a process: what those of its coalition used that are gone since the last reading. Its
+    /// `pid` is no process's, its `ppid` the coalition's first process.
+    short_lived: bool = false
+}
+
+/// A core kept busy draws about this much on Apple silicon (performance and efficiency cores mixed).
+priv const WATTS_PER_CORE: f64 = 2.0
+
+priv fn estimated_power(cpu: f64, cores: u64) -> f64 {
+    cpu * cores.to_f64() * WATTS_PER_CORE
+}
+
+/// A line of `SHORT_LIVED` is worth showing from the share of the processor that reads as more
+/// than `0%`.
+priv const SHOWN: f64 = 0.0005
+
+priv const NANOSECONDS: f64 = 1_000_000_000.0
+
+/// What a process or a coalition had used by a reading.
+@derive(Copy)
+pub struct Used {
+    cpu_ns: u64 = 0
+    energy_nj: u64 = 0
+    disk: u64 = 0
+}
+
+priv fn less(a: Used, b: Used) -> Used {
+    Used {
+        cpu_ns: a.cpu_ns.saturating_sub(b.cpu_ns)
+        energy_nj: a.energy_nj.saturating_sub(b.energy_nj)
+        disk: a.disk.saturating_sub(b.disk)
+    }
+}
+
+priv fn part(a: Used, share: f64) -> Used {
+    Used {
+        cpu_ns: (a.cpu_ns.to_f64() * share).to_u64()
+        energy_nj: (a.energy_nj.to_f64() * share).to_u64()
+        disk: (a.disk.to_f64() * share).to_u64()
+    }
+}
+
+/// What a process had used by the last reading: exactly (its own accounts), or by its rough clock.
+/// A pid is given again once its process is gone: the time it started tells them apart.
+@derive(Copy)
+pub struct Before {
+    started: u64
+    exact: bool
+    used: Used
+    /// Bytes, at that reading.
+    memory: u64
+}
+
+/// A coalition's accounts at a reading.
+@derive(Copy)
+pub struct Coalition {
+    used: Used
+    /// What its graphics drew.
+    graphics_nj: u64
+    /// How many of its processes have ended.
+    exited: u64
+    /// How many it had running.
+    members: u64
+}
+
+/// What stays of a process while it runs the same executable: asked once, not at each reading.
+priv struct Known {
+    started: u64
+    /// The kernel's short name for it, which changes when it execs another executable.
+    short: str
+    path: str
+    name: str
+    coalition: u64
+    responsible: Option<i32>
+}
+
+priv fn known_of(process: Process) -> Known needs { Kernel } {
+    let path = path_of(process.pid) ?? process.name.clone()
+    Known {
+        started: process.started
+        short: process.name.clone()
+        name: name_of(path)
+        path
+        coalition: coalition_of(process.pid)
+        responsible: responsible_for(process.pid)
+    }
+}
+
+/// What is known of a process: what was, while it is the same process running the same executable.
+priv fn identity_of(move was: Option<Known>, process: Process) -> Known needs { Kernel } {
+    let .Some(known) = was else {
+        return known_of(process)
+    }
+    if known.started == process.started && known.short == process.name {
+        known
+    } else {
+        known_of(process)
+    }
+}
+
+/// A process at this reading.
+priv struct Reading {
+    proc: Proc
+    coalition: u64
+    started: u64
+    /// New since the last reading: all it has used, it used since.
+    born: bool
+    exact: bool
+    used: Used
+    /// What it used since the last reading, once known.
+    spent: Option<Used> = .None
+    /// Whether the chip measured the energy in `spent`.
+    metered: bool = false
+    /// The energy its coalition's graphics drew since the last reading, for its first process.
+    graphics_nj: u64 = 0
+}
+
+pub struct Reader {
+    before: Map<i32, Before>
+    coalitions: Map<u64, Coalition>
+    priv known: Map<i32, Known>
+    /// The monotonic clock at the last reading, in nanoseconds.
+    at: Option<u64> = .None
+    /// Microseconds since 1970 at the last reading: a process started since is new.
+    wall: u64 = 0
+    /// The kernel's list of processes, and a ledger: kept from one reading to the next.
+    listing: Vec<u8>
+    ledger: Vec<i64>
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { before: [], coalitions: [], known: [], listing: [], ledger: [] }
+}
+
+pub fn Reader.read(mut r: Reader, cores: u64) -> Vec<Proc> needs { Kernel, std.sys.Clock, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    let elapsed_ns: f64 = match r.at {
+        .Some(at) => now.saturating_sub(at).to_f64()
+        .None => 0.0
+    }
+    r.at = .Some(now)
+    let last_wall = r.wall
+    r.wall = positive(std.sys.Clock.wall().ns / 1000)
+    let width = std.num.max(cores, 1)
+    let tick = timebase()
+    let layout = ledger_layout()
+    let user = Kernel.getuid()
+
+    let known: Map<i32, Known> = Map.with_capacity(r.known.len())
+    let readings: Vec<Reading> = Vec.with_capacity(r.known.len())
+    let unread: Vec<Reading> = []
+    let listed = processes(mut r.listing)
+    for process in listed {
+        let pid = process.pid
+        let was = r.known.remove(pid)
+        let same = was is .Some(known) && known.started == process.started
+        let born = !same && elapsed_ns > 0.0 && process.started >= last_wall
+        let identity = identity_of(move was, process)
+        let proc = Proc { pid, ppid: process.ppid, responsible: identity.responsible, name: identity.name.clone(), path: identity.path.clone() }
+        let exact = false
+        let read = false
+        let used = Used {}
+        // Another user's process keeps its own accounts to itself: they are not asked for.
+        if process.user == user {
+            if rusage(pid) is .Some(accounts) {
+                proc.own = true
+                proc.memory = accounts.footprint
+                exact = true
+                read = true
+                used = Used { cpu_ns: nanoseconds(accounts.ticks, tick), energy_nj: accounts.energy_nj, disk: accounts.disk }
+            }
+        }
+        if !read {
+            if layout is .Some(entries) {
+                if ledger_of(pid, entries, mut r.ledger) is .Some(pair) {
+                    proc.memory = pair.1
+                    read = true
+                    used = Used { cpu_ns: nanoseconds(pair.0, tick) }
+                }
+            }
+        }
+        let reading = Reading { proc, coalition: identity.coalition, started: process.started, born, exact, used }
+        if read {
+            readings.push(reading)
+        } else {
+            unread.push(reading)
+        }
+        known.insert(pid, identity)
+    }
+    r.known = known
+    // Where macOS keeps the ledgers to itself: `ps`, which runs as root, for its processor time
+    // and the resident memory in place of the footprint.
+    if !unread.is_empty() {
+        let pids: Vec<i32> = [reading.proc.pid for reading in unread]
+        let rows = ps(pids)
+        for reading in move unread {
+            if row_of(rows, reading.proc.pid) is .Some(row) {
+                let found = reading
+                found.proc.memory = row.rss_kb * 1024
+                found.used.cpu_ns = row.cpu_ns
+                readings.push(found)
+            }
+        }
+    }
+    for reading in mut readings {
+        let before = r.before.lookup(reading.proc.pid)
+        reading.spent = spent_since(before, reading.started, reading.exact, reading.used, reading.born)
+        reading.metered = reading.exact && reading.used.energy_nj > 0
+        if reading.spent is .Some(spent) {
+            reading.proc.ran = spent.cpu_ns != 0
+        }
+    }
+
+    // Coalition by coalition, its processes side by side.
+    readings.sort_by { a, b => a.coalition.cmp(b.coalition) }
+    let coalitions: Map<u64, Coalition> = Map.with_capacity(r.coalitions.len())
+    let short_lived: Vec<Reading> = []
+    let start: u64 = 0
+    while start < readings.len() {
+        let id = readings[start].coalition
+        let from = start
+        let to = start + 1
+        while to < readings.len() && readings[to].coalition == id {
+            to += 1
+        }
+        start = to
+        let members = to - from
+        let before = r.coalitions.lookup(id)
+        // Nothing happened in it: no process came or went, none used the processor. Its accounts
+        // are as they were, and reading them is the half of a reading's cost.
+        if before is .Some(was) && was.members == members && idle(readings, from, to) {
+            coalitions.insert(id, was)
+            continue
+        }
+        if id == 0 {
+            continue
+        }
+        let .Some(accounts) = coalition_accounts(id) else {
+            continue
+        }
+        let account = Coalition {
+            used: Used { cpu_ns: nanoseconds(accounts.ticks, tick), energy_nj: accounts.energy_nj, disk: accounts.disk }
+            graphics_nj: accounts.graphics_nj
+            exited: accounts.exited
+            members
+        }
+        coalitions.insert(id, account)
+        let .Some(was) = before else {
+            continue
+        }
+        // A process of the user's whose past is not known would leave its share to the others.
+        if !accounted(readings, from, to) {
+            continue
+        }
+
+        let first = first_of(readings, from, to)
+        readings[first].graphics_nj = account.graphics_nj.saturating_sub(was.graphics_nj)
+
+        let own = Used {}
+        let others: u64 = 0
+        let clocks: u64 = 0
+        for at in from..to {
+            let spent = readings[at].spent ?? Used {}
+            if readings[at].exact {
+                own = Used { cpu_ns: own.cpu_ns + spent.cpu_ns, energy_nj: own.energy_nj + spent.energy_nj, disk: own.disk + spent.disk }
+            } else {
+                others += 1
+                clocks += spent.cpu_ns
+            }
+        }
+        let rest = less(less(account.used, was.used), own)
+        if others > 0 {
+            for at in from..to {
+                if !readings[at].exact {
+                    let clock = (readings[at].spent ?? Used {}).cpu_ns
+                    let share = if clocks > 0 { clock.to_f64() / clocks.to_f64() } else { 1.0 / others.to_f64() }
+                    readings[at].spent = .Some(part(rest, share))
+                    readings[at].metered = account.used.energy_nj > 0
+                }
+            }
+        } else if account.exited != was.exited && rest.cpu_ns.to_f64() >= SHOWN * elapsed_ns * width.to_f64() && id <= 2_147_483_647 {
+            short_lived.push(Reading {
+                proc: Proc { pid: 0 - id.to_i32(), ppid: readings[first].proc.pid, name: SHORT_LIVED, short_lived: true }
+                coalition: 0
+                started: 0
+                born: false
+                exact: true
+                used: Used {}
+                spent: .Some(rest)
+                metered: account.used.energy_nj > 0
+            })
+        }
+    }
+    r.coalitions = coalitions
+
+    let seconds = elapsed_ns / NANOSECONDS
+    let seen: Map<i32, Before> = Map.with_capacity(readings.len())
+    let procs: Vec<Proc> = Vec.with_capacity(readings.len() + short_lived.len())
+    readings.append_move(move short_lived)
+    for reading in move readings {
+        let found = reading
+        if found.spent is .Some(spent) && elapsed_ns > 0.0 {
+            found.proc.cpu = std.f64.clamp(spent.cpu_ns.to_f64() / (elapsed_ns * width.to_f64()), 0.0, 1.0)
+            let processor = if found.metered { spent.energy_nj.to_f64() / NANOSECONDS / seconds } else { estimated_power(found.proc.cpu, width) }
+            found.proc.power = processor + found.graphics_nj.to_f64() / NANOSECONDS / seconds
+            found.proc.disk = spent.disk.to_f64() / seconds
+        }
+        if !found.proc.short_lived {
+            seen.insert(found.proc.pid, Before { started: found.started, exact: found.exact, used: found.used, memory: found.proc.memory })
+        }
+        procs.push(found.proc)
+    }
+    r.before = seen
+    // In a steady order, so that lines equal in a sort keep their places from one reading to the
+    // next.
+    procs.sort_by { a, b => a.pid.cmp(b.pid) }
+    procs
+}
+
+priv fn nanoseconds(ticks: u64, tick: f64) -> u64 {
+    (ticks.to_f64() * tick).to_u64()
+}
+
+/// What a process used since the last reading: known when it was read the same way then, or when
+/// it started since.
+priv fn spent_since(before: Option<Before>, started: u64, exact: bool, used: Used, born: bool) -> Option<Used> {
+    if before is .Some(was) && was.started == started && was.exact == exact {
+        return .Some(less(used, was.used))
+    }
+    if born { .Some(used) } else { .None }
+}
+
+/// Whether none of these processes used the processor since the last reading.
+priv fn idle(readings: Vec<Reading>, from: u64, to: u64) -> bool {
+    for at in from..to {
+        let .Some(spent) = readings[at].spent else {
+            return false
+        }
+        if spent.cpu_ns != 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether what each of the user's processes among these used since the last reading is known.
+priv fn accounted(readings: Vec<Reading>, from: u64, to: u64) -> bool {
+    for at in from..to {
+        if readings[at].exact && readings[at].spent.is_none() {
+            return false
+        }
+    }
+    true
+}
+
+/// The first started of these processes.
+priv fn first_of(readings: Vec<Reading>, from: u64, to: u64) -> u64 {
+    let first = from
+    for at in from + 1..to {
+        let earlier = readings[at].started < readings[first].started
+        let twin = readings[at].started == readings[first].started && readings[at].proc.pid < readings[first].proc.pid
+        if earlier || twin {
+            first = at
+        }
+    }
+    first
+}
+
+/// The last part of a path; an app's helpers keep their full name ("Google Chrome Helper (Renderer)").
+pub fn name_of(path: str) -> str {
+    let at = path.rfind("/") ?? return path.clone()
+    path[at + 1..].clone()
+}
+
+/// Runs a command of the shell to its end: what it wrote, or nothing when it could not run.
+priv fn shell_says(script: str) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.command("/bin/sh")
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, script)
+    try {
+        let output = std.sys.Process.run_status(command)?
+        .Some(output.stdout.trim())
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn seconds_since(started: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - started).to_f64() / 1_000_000_000.0
+}
+
+test "reads system processes and the kernel" {
+    provide { Kernel, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let reader = Reader.new()
+        let _first = reader.read(1)
+        std.sys.Clock.sleep(std.time.millis(300))
+        let launchd = false
+        let kernel = false
+        for proc in reader.read(1) {
+            if proc.pid == 1 {
+                // launchd is read, though root's.
+                launchd = !proc.own && proc.memory > 0
+            }
+            if proc.pid == KERNEL_PID {
+                kernel = proc.name == "kernel_task" && proc.memory > 0 && proc.cpu > 0.0
+            }
+        }
+        assert launchd
+        assert kernel
+    }
+}
+
+/// What a process used that started and ended between two readings is not lost: its coalition
+/// kept it.
+test "keeps what short-lived processes used" {
+    provide { Kernel, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let reader = Reader.new()
+        let _first = reader.read(1)
+        let started = std.sys.Clock.now()
+        // Some of a second of one core, in a process gone before the next reading.
+        assert shell_says(r"i=0; while [ $i -lt 400000 ]; do i=$((i+1)); done") is .Some(_)
+        let burnt = seconds_since(started)
+        std.sys.Clock.sleep(std.time.millis(200))
+        let procs = reader.read(1)
+        let seconds = seconds_since(started)
+        let mine = coalition_of(Kernel.getpid())
+        let found = false
+        for line in procs {
+            if line.short_lived && coalition_of(line.ppid) == mine {
+                found = true
+                assert line.pid < 0 && line.name == SHORT_LIVED
+                // The shell kept a core busy for `burnt` of the `seconds` between the readings.
+                assert line.cpu > 0.6 * burnt / seconds && line.cpu <= 1.0
+            }
+        }
+        assert found
+    }
+}
+
+/// A process that came since the last reading is counted from its start, not from nothing.
+test "counts a new process from its start" {
+    provide { Kernel, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let reader = Reader.new()
+        let _first = reader.read(1)
+        std.sys.Clock.sleep(std.time.millis(50))
+        // A loop left running, which the shell names before it ends itself.
+        let .Some(said) = shell_says(r"(while :; do :; done) >/dev/null 2>&1 & echo $!") else {
+            assert false
+            return
+        }
+        let child = (std.num.parse_i64(said) ?? 0).to_i32()
+        assert child > 1
+        std.sys.Clock.sleep(std.time.millis(500))
+        let busy: f64 = -1.0
+        for proc in reader.read(1) {
+            if proc.pid == child {
+                busy = proc.cpu
+            }
+        }
+        let _ended = end_process(child, true)
+        // A loop keeps a core busy from its first reading, or a good part of one on a loaded Mac:
+        // what was not counted from its start would be at 0.
+        assert busy > 0.2
+    }
+}

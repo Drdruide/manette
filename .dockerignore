@@ -1,0 +1,9 @@
+# What the site's image needs, and nothing else.
+*
+!blood
+!site
+site/public
+!scripts/build-site.sh
+!blood-lint.json
+!package.lock
+!workspace.blood

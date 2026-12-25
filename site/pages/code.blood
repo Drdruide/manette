@@ -1,0 +1,67 @@
+/// The app's code as the site shows it: taken from the files themselves, never copied by hand.
+namespace pages
+
+priv const KEYWORDS: [str; 22] = [
+    "assert", "break", "continue", "else", "false", "fn", "for", "if", "in", "is", "let",
+    "loop", "match", "move", "mut", "namespace", "priv", "pub", "return", "struct", "test", "true"
+]
+
+/// The part of a file from the line that starts with `first` to the first line that closes it.
+pub fn excerpt(source: str, first: str) -> str fails { Unknown } {
+    let part = ""
+    let inside = false
+    for line in source.lines() {
+        inside = inside || line.starts_with(first)
+        if inside {
+            part.push("${line}\n")
+            if line == "}" {
+                return part
+            }
+        }
+    }
+    fail Unknown { name: first.clone() }
+}
+
+priv fn in_a_word(byte: u8) -> bool {
+    byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9' || byte == '_'
+}
+
+/// Blood as HTML: its keywords, its texts, its comments and its signs each in a colour.
+pub fn highlighted(code: str) -> str {
+    let html = std.text.with_capacity(code.len() * 3)
+    let at: u64 = 0
+    while at < code.len() {
+        let byte = code.byte(at)
+        let end = at + 1
+        let class = ""
+        if byte == '/' && end < code.len() && code.byte(end) == '/' {
+            while end < code.len() && code.byte(end) != '\n' { end += 1 }
+            class = "c"
+        } else if byte == '"' {
+            while end < code.len() && code.byte(end) != '"' { end += 1 }
+            end = std.num.min(end + 1, code.len())
+            class = "s"
+        } else if in_a_word(byte) {
+            while end < code.len() && in_a_word(code.byte(end)) { end += 1 }
+            for keyword in KEYWORDS {
+                if keyword == code[at..end] { class = "k" }
+            }
+        } else if byte != ' ' && byte != '\n' {
+            while end < code.len() && code.byte(end) != ' ' && code.byte(end) != '\n' && code.byte(end) != '"' && !in_a_word(code.byte(end)) { end += 1 }
+            class = "o"
+        }
+        if class.is_empty() {
+            html.push(escaped(code[at..end].clone()))
+        } else {
+            html.push("<span class=\"${class}\">${escaped(code[at..end].clone())}</span>")
+        }
+        at = end
+    }
+    html
+}
+
+test "colours the code without losing any of it" {
+    assert highlighted("let a = 1") == "<span class=\"k\">let</span> a <span class=\"o\">=</span> 1"
+    assert highlighted("say(\"<if>\") // if") == "say<span class=\"o\">(</span><span class=\"s\">&quot;&lt;if&gt;&quot;</span><span class=\"o\">)</span> <span class=\"c\">// if</span>"
+    assert excerpt("a {\n}\nfn b() {\n    1\n}\nc", "fn b")? == "fn b() {\n    1\n}\n"
+}

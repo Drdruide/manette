@@ -1,0 +1,28 @@
+<main id="main" class="page article">
+<h1 class="name">{{name}}</h1>
+<p class="under">{{text}} <span class="quiet">it belongs to {{owner}}.</span></p>
+<p class="under"><mark>{{verdict}}</mark></p>
+<canvas class="scene" data-scene="{{scene}}" aria-hidden="true"></canvas>
+<section class="part">
+<header><h2>why it is busy</h2></header>
+<div class="prose"><p>{{busy}}</p></div>
+</section>
+<section class="part">
+<header><h2>what to do</h2></header>
+<div class="prose"><ul>
+{{todo}}</ul></div>
+</section>
+<section class="part">
+<header><h2>can you end it?</h2></header>
+<div class="prose"><p>{{end}}</p></div>
+</section>
+<section class="part">
+<header><h2>see it on your Mac</h2><p>Manette puts these words beside {{name}} in its list, with what it uses right now.</p></header>
+<div class="get inline"><a class="box" href="{{download}}"><span>Manette {{version}}, free and open source<br><span class="quiet">{{requirements}}</span></span><span class="stamp">download</span></a></div>
+</section>
+<section class="part">
+<header><h2>its neighbours</h2><a class="more" href="/process/">all {{count}} of them</a></header>
+<div class="index">
+{{near}}</div>
+</section>
+</main>

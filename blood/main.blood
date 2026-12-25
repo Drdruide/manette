@@ -1,0 +1,143 @@
+/// Manette: a task manager for the Mac.
+namespace manette
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let args = std.os.args()
+    if args.len() > 1 && (args[0] == "--raw" || args[0] == "--apps" || args[0] == "--host" || args[0] == "--net" || args[0] == "--bench") {
+        return try {
+            provide { Kernel, Machine, Dock } {
+                match args[0] {
+                    "--raw" => raw(args)?
+                    "--apps" => apps(args)?
+                    "--host" => totals(args)?
+                    "--bench" => bench(args)?
+                    _ => traffic(args)?
+                }
+            }
+            0
+        } catch {
+            std.sys.IoError { .. } => 1
+        }
+    }
+    provide { Kernel, Machine, Dock, AppKit, ui.WindowHost, std.tasks.PoolTasks } {
+        let state = State.start()
+        state.watch = AppKit.watch()
+        choose(mut state, args)
+        // A picture shows the shortcut, and leaves it to the Manette that stays.
+        state.shortcut = !state.follows || AppKit.take_shortcut() == 1
+        state.at_login = AppKit.opens_at_login() == 1
+        let orders = std.sync.Channel.unbounded<Order>()
+        let readings = std.sync.Channel.unbounded<Shown>()
+        let _sent = orders.try_send(.Watch)
+        let done = true
+        scope {
+            let reader = fork { sampling(orders, readings) }
+            done = window(mut state, args, orders, readings)
+            orders.close()
+            reader.join_ok()
+        }
+        orders.release()
+        readings.release()
+        if done { 0 } else { 1 }
+    }
+}
+
+/// What the command line asks of the window, for pictures of it: `--appearance light|dark`,
+/// `--tab performance`, `--sort COLUMN`, `--size WIDTHxHEIGHT`.
+priv fn choose(mut state: State, args: Vec<str>) {
+    if argument(args, "--appearance") is .Some(appearance) {
+        state.forced = .Some(appearance == "dark")
+        state.dark = appearance == "dark"
+    }
+    if argument(args, "--sort") is .Some(column) {
+        state.sort = match column {
+            "name" => .Name
+            "memory" => .Memory
+            "energy" => .Energy
+            "network" => .Network
+            _ => .Cpu
+        }
+    }
+    if argument(args, "--tab") == .Some("performance") {
+        state.tab = .Performance
+    }
+    if argument(args, "--size") is .Some(size) {
+        let parts = size.split("x")
+        if parts.len() == 2 {
+            state.width = (std.num.parse_f64(parts[0]) ?? WIDTH.to_f64()).to_f32()
+            state.height = (std.num.parse_f64(parts[1]) ?? HEIGHT.to_f64()).to_f32()
+        }
+    }
+    // A picture is taken whether the window can be seen or not.
+    state.follows = argument(args, "--capture") is .None
+}
+
+/// The window, until Manette is quit. With `--capture FILE`, until its picture is written there as a
+/// PNG, once it shows two readings, or `--readings` of them: with `--select NAME` and `--open NAME`,
+/// a line selected or open on its processes; with `--search TEXT`, what the search field holds.
+/// Whether the picture asked for was taken.
+priv fn window(mut state: State, args: Vec<str>, orders: std.sync.Channel<Order>, readings: std.sync.Channel<Shown>) -> bool needs { AppKit, ui.WindowHost, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let capture = argument(args, "--capture")
+    let enough: u64 = 2
+    if argument(args, "--readings") is .Some(count) {
+        enough = std.num.clamp(std.num.parse_u64(count) ?? 2, 2, HISTORY)
+    }
+    let prepared = false
+    let still: Option<Still> = .None
+    let still_on = state.tab
+    let close_hides = !state.follows
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer runner.close()
+    while runner.next(mut state, { s, mut sh => shell(s, mut sh) }, { _window, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, orders, readings) }) {
+        // The title is drawn on the line of the window's buttons, wherever this macOS puts them.
+        if state.find_buttons() {
+            runner.invalidate(ui.app.MAIN)
+        }
+        // Asked until the window is there to take it, and again on the other tab.
+        if still is .None || still_on != state.tab {
+            still = keep_search_still(state.tab)
+            still_on = state.tab
+        }
+        close_hides = close_hides || AppKit.close_hides() == 1
+        let .Some(file) = capture else {
+            continue
+        }
+        if !prepared && state.has_read() {
+            prepared = true
+            if argument(args, "--select") is .Some(name) && state.key_named(name) is .Some(key) {
+                state.selected = .Some(.Group { key })
+            }
+            if argument(args, "--open") is .Some(name) && state.key_named(name) is .Some(key) {
+                state.toggle(key)
+            }
+            if argument(args, "--search") is .Some(text) {
+                state.search(text.clone())
+            }
+            runner.invalidate(ui.app.MAIN)
+        }
+        if state.history.cpu.len() < enough {
+            continue
+        }
+        let captured = false
+        let _open = runner.with_window(ui.app.MAIN) { mut window => captured = window.screenshot(file) }
+        let said = "manette: the window's buttons end ${state.buttons.right} points from its left edge, their middle ${state.buttons.middle} points from its top; the title starts at ${SIDEBAR + INSET}, in a bar ${toolbar_height(state.buttons)} points tall"
+        std.sys.Stdio.eprintln(said)
+        if still is .Some(part) {
+            let kept = "manette: presses do not move the window from ${part.left} points from its left edge on, ${part.top} to ${part.top + part.height} points from its top"
+            std.sys.Stdio.eprintln(kept)
+        }
+        // The picture holds what Manette draws; macOS draws the window's buttons over it.
+        return captured && AppKit.picture_with_buttons(std.bytes.of_str(file)) >= 0
+    }
+    true
+}
+
+/// The value that follows `name` on the command line.
+priv fn argument(args: Vec<str>, name: str) -> Option<str> {
+    for at in 0..args.len() {
+        if args[at] == name && at + 1 < args.len() {
+            return .Some(args[at + 1].clone())
+        }
+    }
+    .None
+}

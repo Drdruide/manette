@@ -1,0 +1,234 @@
+/// What the page calls. The window is Blood's, without a screen: each event gives a frame, whose
+/// planes the page copies out and paints.
+namespace demo
+
+struct Page {
+    demo: Demo
+    win: ui.Scene<manette.Msg>
+    shell: ui.Window
+    letters: Letters
+    hits: ui.engine.Projected
+    controls: Vec<ui.engine.A11yNode>
+}
+
+/// `letters`: see `Letters`.
+@export("open_window")
+pub fn open_window(width: f32, height: f32, calm: bool, letters: [f32]) -> u64 {
+    let win = ui.Scene.open<manette.Msg>(256, width, height)
+    if calm { win.prefer(.Reduced) }
+    std.hot.box_new<Page>(Page {
+        demo: Demo.new(width, height)
+        win: move win
+        shell: ui.Window.headless(.Dark)
+        letters: Letters.new(letters)
+        hits: ui.engine.Projected { hits: [], runs: [], quads: [] }
+        controls: []
+    })
+}
+
+@export("close_window")
+pub fn close_window(handle: u64) -> bool {
+    std.hot.try_box_drop<Page>(handle)
+}
+
+/// Runs an event through the window. Gives back when to draw next, in milliseconds of the same
+/// clock: 0 for the next frame, less for nothing to wait for.
+@export("step_window")
+pub fn step_window(handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32) -> f64 {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return -1.0 }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    let t_ns = std.num.max(now_ns, p.win.now_ns)
+    p.demo.now = t_ns
+    p.demo.asked = ""
+    if kind == ui.engine.EV_RESIZE {
+        p.demo.state.width = a.to_f32() / 16.0
+        p.demo.state.height = b.to_f32() / 16.0
+    }
+    let event = ui.engine.HostEvent { kind, mods, a, b, t_ns }
+    if ui.engine.route_event_tick_with(event, mut p.win, mut p.demo, draw, on) {
+        let _sent = ui.engine.dispatch_host_event_with(event, mut p.win, mut p.demo, draw, on)
+    }
+    let _kind = p.win.step_with(p.demo, mut p.shell, p.letters, draw)
+    p.find_controls()
+    if p.win.wants_frame_now() {
+        0.0
+    } else if p.win.next_deadline_ns() is .Some(due) {
+        due.to_f64() / 1_000_000.0
+    } else {
+        -1.0
+    }
+}
+
+/// What can be clicked or typed in, with its place, for the keyboard and for screen readers.
+priv fn Page.find_controls(mut p: Page) {
+    p.controls.clear()
+    // It may not allocate: the room comes first.
+    p.hits.hits.clear()
+    p.hits.hits.reserve(std.num.max(p.win.slab.v.decl.len(), p.win.slab.shown.ghost_cap))
+    p.win.project_controls(mut p.hits)
+    for hit in p.hits.hits {
+        if hit.kind is .Button && p.win.a11y.node(hit.id) is .Some(said) {
+            let control = said.to_abi(said.label_at, said.value_at)
+            control.x = hit.at.x
+            control.y = hit.at.y
+            control.w = hit.at.w
+            control.h = hit.at.h
+            p.controls.push(control)
+        }
+    }
+}
+
+/// Another reading of the imaginary Mac, two seconds after the last.
+@export("next_reading")
+pub fn next_reading(handle: u64) {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    p.demo.read()
+    p.win.invalidate()
+}
+
+@export("show_dark")
+pub fn show_dark(handle: u64, dark: bool) {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    p.demo.state.dark = dark
+    p.win.invalidate()
+}
+
+/// What the page's own field holds: the browser knows more keyboards than a canvas does.
+@export("search_for")
+pub fn search_for(handle: u64, typed: [u8]) {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    let text = try { std.text.from_utf8_slice(typed)? } catch { std.Malformed => return }
+    p.demo.state.search(move text)
+    p.win.invalidate()
+}
+
+/// The process whose page this event asked for, if it did.
+@export("read_asked")
+pub fn read_asked(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return 0 }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    let room = out.len()
+    copy(std.bytes.of_str(p.demo.asked), mut out[0..room])
+}
+
+/// Copies a plane out when there is room for it, and says how long it is either way.
+priv fn copy<T: std.Copy>(plane: [T], mut out: [T]) -> u32 {
+    if plane.len() > 0 && out.len() >= plane.len() {
+        let _count = std.slice.copy_from<T>(mut out, plane)
+    }
+    plane.len().to_u32()
+}
+
+@export("read_quads")
+pub fn read_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return 0 }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    let room = out.len()
+    copy(p.shell.core.fb.quads.view_of(), mut out[0..room])
+}
+
+@export("read_tris")
+pub fn read_tris(handle: u64, mut out: [ui.engine.TriInst]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return 0 }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    let room = out.len()
+    copy(p.shell.core.fb.tris.view_of(), mut out[0..room])
+}
+
+@export("read_strokes")
+pub fn read_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return 0 }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    let room = out.len()
+    copy(p.shell.core.fb.strokes.view_of(), mut out[0..room])
+}
+
+@export("read_icons")
+pub fn read_icons(handle: u64, mut out: [ui.engine.IconRun]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return 0 }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    let room = out.len()
+    copy(p.shell.core.fb.icons.view_of(), mut out[0..room])
+}
+
+@export("read_runs")
+pub fn read_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return 0 }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    let room = out.len()
+    copy(p.shell.core.fb.runs.view_of(), mut out[0..room])
+}
+
+@export("read_clips")
+pub fn read_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return 0 }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    let room = out.len()
+    copy(p.shell.core.fb.clips.view_of(), mut out[0..room])
+}
+
+/// What the runs and the icons say.
+@export("read_text")
+pub fn read_text(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return 0 }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    let room = out.len()
+    let typed = p.shell.core.fb.text.view_of()
+    copy(if typed.len() > 0 { typed } else { p.win.slab.v.decl.bytes.view_of() }, mut out[0..room])
+}
+
+@export("read_controls")
+pub fn read_controls(handle: u64, mut out: [ui.engine.A11yNode]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return 0 }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    let room = out.len()
+    copy(p.controls.view_of(), mut out[0..room])
+}
+
+/// What the controls are called.
+@export("read_names")
+pub fn read_names(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return 0 }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    let room = out.len()
+    copy(p.win.a11y.curr.name_bytes(), mut out[0..room])
+}
+
+test "a click on the sentence's button quits what slows the Mac down" {
+    let letters: Vec<f32> = []
+    for _at in 0..102 {
+        letters.push(6.0)
+    }
+    letters[0] = 0.0
+    letters[1] = 13.0
+    let page = open_window(1160.0, 730.0, true, letters.view_of())
+    assert step_window(page, 1_000_000, ui.engine.EV_TICK, 0, 0, 0) <= 0.0
+    let quit = control_named(page, "Quit Video Editor")
+    assert quit is .Some(_)
+    let across = 0
+    let down = 0
+    if quit is .Some(at) {
+        across = ((at.x + at.w / 2.0) * 16.0).to_i32()
+        down = ((at.y + at.h / 2.0) * 16.0).to_i32()
+    }
+    let _down = step_window(page, 2_000_000, ui.engine.EV_DOWN, 0, across, down)
+    let _up = step_window(page, 3_000_000, ui.engine.EV_UP, 0, across, down)
+    assert control_named(page, "Quit Video Editor") is .None
+    assert close_window(page)
+}
+
+/// The place of a control, by its name.
+priv fn control_named(handle: u64, name: str) -> Option<ui.engine.A11yNode> {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return .None }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    let names = p.win.a11y.curr.name_bytes()
+    for control in p.controls {
+        if names[control.label_at.to_u64()..(control.label_at + control.label_len).to_u64()] == std.bytes.of_str(name).view_of() {
+            return .Some(control)
+        }
+    }
+    .None
+}

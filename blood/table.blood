@@ -1,0 +1,291 @@
+/// The Apps tab: every app with what it uses, each number on its graphite pill, the processes of
+/// macOS worth a line, and the rest in one line.
+namespace manette
+
+/// How many columns of numbers.
+priv const COLUMNS: f32 = 4.0
+
+/// The tab. `room`: how wide the pane is.
+priv fn apps_tab(mut v: ui.View<Msg>, s: State, room: f32, st: Styles) {
+    apps_bar(mut v, s, st)
+    rule(mut v, "over the sentence", st)
+    status(mut v, s, room, st)
+    rule(mut v, "under the sentence", st)
+    head(mut v, s, st)
+    rule(mut v, "under the head", st)
+    lines(mut v, s, room, st)
+    rule(mut v, "over the foot", st)
+    foot(mut v, s, room, st)
+}
+
+/// The title bar over the tab: its name where every line starts, and the search field at the other
+/// end.
+priv fn apps_bar(mut v: ui.View<Msg>, s: State, st: Styles) {
+    v.row("toolbar", ui.Box { h: .Fixed(toolbar_height(s.buttons)), align: .Center, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+        v.text("title", "Apps", st.title)
+        v.spacer("room", .Fill, .Fixed(1.0))
+        v.row("search", ui.Box { w: .Fixed(SEARCH), h: .Fixed(CONTROL), align: .Center, gap: S2, pad: ui.Insets.xy(S2, 0.0), style: st.field }) { mut v =>
+            v.icon("glyph", "magnifyingglass", ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec { tint: .Color(st.look.muted) })
+            v.field("field", "Search", s.typed, ui.FieldSpec { h: .Fixed(CONTROL), font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)), style: if s.typed.is_empty() { st.untyped } else { st.typed } }, { move typed => Msg.Search { typed } })
+        }
+    }
+}
+
+priv fn head(mut v: ui.View<Msg>, s: State, st: Styles) {
+    v.row("head", ui.Box { h: .Fixed(HEAD), align: .Center, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+        v.row("name", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.on_click(.Sort(.Name))
+            v.text("label", "Name", if s.sort == .Name { st.small_on } else { st.small })
+        }
+        column(mut v, "cpu", "CPU", .Cpu, s.sort, st)
+        column(mut v, "memory", "Memory", .Memory, s.sort, st)
+        column(mut v, "energy", "Energy", .Energy, s.sort, st)
+        column(mut v, "network", "Network", .Network, s.sort, st)
+    }
+}
+
+/// The head of a column of numbers: a click sorts by it, heaviest first.
+priv fn column(mut v: ui.View<Msg>, key: str, label: str, by: Column, sorted: Column, st: Styles) {
+    v.row(key, ui.Box { w: .Fixed(COLUMN), h: .Fill, align: .Center, justify: .End, gap: S1, pad: ui.Insets { right: S2 } }) { mut v =>
+        v.on_click(.Sort(by))
+        v.text("label", label, if sorted == by { st.small_on } else { st.small })
+        if sorted == by {
+            v.icon("sorted", "arrow.down", ui.Size { w: 10.0, h: 10.0 }, ui.IconSpec { tint: .Color(st.look.ink) })
+        }
+    }
+}
+
+/// `room`: how wide the pane is.
+priv fn lines(mut v: ui.View<Msg>, s: State, room: f32, st: Styles) {
+    // What the names have, between the edge of the lines and the first number.
+    let names = room - 2.0 * (BEHIND + S2) - COLUMNS * COLUMN
+    v.scroll("lines", ui.Box { h: .Fill, pad: ui.Insets { left: BEHIND, right: BEHIND, bottom: S1 } }) { mut v =>
+        let apps = matching(s.grouped.apps, s.sort, s.query)
+        let system = matching(s.grouped.system, s.sort, s.query)
+        let background = s.grouped.background.procs.len() > 0 && matches(s.grouped.background, s.query)
+        if !apps.is_empty() {
+            group_head(mut v, "apps", "Apps", st)
+            for at in apps {
+                group_lines(mut v, "app", at, s.grouped.apps[at], s, names, st)
+            }
+        }
+        if !system.is_empty() || background {
+            group_head(mut v, "macos", "macOS", st)
+            // kernel_task first: it explains the others.
+            for at in system {
+                if s.grouped.system[at].name == "kernel_task" {
+                    group_lines(mut v, "system", at, s.grouped.system[at], s, names, st)
+                }
+            }
+            for at in system {
+                if s.grouped.system[at].name != "kernel_task" {
+                    group_lines(mut v, "system", at, s.grouped.system[at], s, names, st)
+                }
+            }
+            if background {
+                group_lines(mut v, "background", 0, s.grouped.background, s, names, st)
+            }
+        }
+        if apps.is_empty() && system.is_empty() && !background && s.has_read() {
+            v.row("nothing", ui.Box { h: .Fixed(ROW * 2.0), align: .Center, justify: .Center }) { mut v =>
+                v.text("said", "Nothing is called “${s.typed.trim()}”.", st.muted)
+            }
+        }
+    }
+}
+
+/// Whether a line is one the search looks for: by its name, or the name of one of its processes.
+pub fn matches(line: Group, query: str) -> bool {
+    if query.is_empty() || line.name.lower().contains(query) {
+        return true
+    }
+    for proc in line.procs {
+        if proc.name.lower().contains(query) {
+            return true
+        }
+    }
+    false
+}
+
+/// The places of the lines the search looks for, in the order of the sorted column.
+pub fn matching(groups: Vec<Group>, by: Column, query: str) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for at in sorted(groups, by) {
+        if matches(groups[at], query) {
+            order.push(at)
+        }
+    }
+    order
+}
+
+/// The places of these lines in the order of the sorted column: heaviest first, or by name.
+pub fn sorted(groups: Vec<Group>, by: Column) -> Vec<u64> {
+    let order: Vec<u64> = [at for at in 0..groups.len()]
+    order.sort_by { a, b => before(groups[a], groups[b], by).then(a.cmp(b)) }
+    order
+}
+
+priv fn before(a: Group, b: Group, by: Column) -> Ordering {
+    match by {
+        .Name => a.name.lower().cmp(b.name.lower())
+        .Cpu => descending(a.cpu, b.cpu)
+        .Memory => b.memory.cmp(a.memory)
+        .Energy => descending(a.power, b.power)
+        .Network => descending(a.net ?? 0.0, b.net ?? 0.0)
+    }
+}
+
+priv fn descending(a: f64, b: f64) -> Ordering {
+    if a > b {
+        .Less
+    } else if a < b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn group_head(mut v: ui.View<Msg>, key: str, name: str, st: Styles) {
+    v.row(key, ui.Box { h: .Fixed(GROUP), align: .End, pad: ui.Insets { left: S2, bottom: S1 } }) { mut v =>
+        v.text("name", name, st.caption)
+    }
+}
+
+/// The places of a line's processes in the order of the sorted column.
+pub fn sorted_procs(procs: Vec<Proc>, by: Column) -> Vec<u64> {
+    let order: Vec<u64> = [at for at in 0..procs.len()]
+    order.sort_by { a, b =>
+        let first = match by {
+            .Name => procs[a].name.lower().cmp(procs[b].name.lower())
+            .Cpu => descending(procs[a].cpu, procs[b].cpu)
+            .Memory => procs[b].memory.cmp(procs[a].memory)
+            .Energy => descending(procs[a].power, procs[b].power)
+            .Network => descending(procs[a].net ?? 0.0, procs[b].net ?? 0.0)
+        }
+        first.then(a.cmp(b))
+    }
+    order
+}
+
+/// A group's line, and under it its processes when it is open.
+priv fn group_lines(mut v: ui.View<Msg>, name: str, at: u64, line: Group, s: State, room: f32, st: Styles) {
+    let expandable = opens(line)
+    // A search opens every line it finds something in, but the background processes' one.
+    let open = expandable && (s.expanded.contains_str(line.key) || (!s.query.is_empty() && line.kind != .Background))
+    let selected = s.selected == .Some(Line.Group { key: line.key.clone() })
+    v.col_at(name, at, ui.Box {}) { mut v =>
+        v.row("line", ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets.xy(S2, 0.0), style: if selected { st.row_selected } else { st.row } }) { mut v =>
+            v.on_click(.Click(.Group { key: line.key.clone() }))
+            v.row("name", ui.Box { h: .Fill, align: .Center, style: st.cut }) { mut v =>
+                v.row("chevron", ui.Box { w: .Fixed(CHEVRON + S1), h: .Fill, align: .Center }) { mut v =>
+                    if expandable {
+                        v.on_click(.Toggle(line.key.clone()))
+                        v.describe(if open { ui.EXPANDED } else { 0 }, if line.kind == .Background { "What runs in the background" } else { "What runs behind ${line.name}" })
+                        v.icon("glyph", if open { "chevron.down" } else { "chevron.right" }, ui.Size { w: CHEVRON, h: CHEVRON }, ui.IconSpec { pt_size: 9.0, weight: 6, tint: .Color(st.look.muted) })
+                    }
+                }
+                let named = if selected { st.medium } else { st.text }
+                let font = if selected { medium_font() } else { body_font() }
+                let left = room - CHEVRON - S1 - ICON - 2.0 * S2
+                match line.kind {
+                    .App => {
+                        v.icon("icon", line.bundle ?? "", ui.Size { w: ICON, h: ICON }, ui.IconSpec { kind: .File, tint: .Native {} })
+                        let note = if line.running() > 1 { "${line.running()} processes" } else { "" }
+                        if note.is_empty() {
+                            after(mut v, "name", fit(mut v, line.name, font, left), named)
+                        } else {
+                            let taken = v.measure_text(note, body_font()) + S2
+                            after(mut v, "name", fit(mut v, line.name, font, left - taken), named)
+                            after(mut v, "note", note, st.muted)
+                        }
+                    }
+                    .System => {
+                        tile(mut v, "gearshape", st)
+                        if explain(line.name) is .Some(_) {
+                            after(mut v, "name", fit(mut v, line.name, font, left - INFO), named)
+                            info_button(mut v, line, st)
+                        } else {
+                            after(mut v, "name", fit(mut v, line.name, font, left), named)
+                        }
+                    }
+                    .Background => {
+                        tile(mut v, "ellipsis", st)
+                        after(mut v, "name", "${line.procs.len()} background processes", st.muted)
+                    }
+                }
+            }
+            // The kernel's memory and energy are nowhere to be read: a dash, as for its network.
+            let kernel = line.pid == .Some(KERNEL_PID)
+            pill(mut v, "cpu", percent(line.cpu), cpu_level(line.cpu), selected, st)
+            if kernel {
+                pill(mut v, "memory", "—", 0, selected, st)
+                pill(mut v, "energy", "—", 0, selected, st)
+            } else {
+                pill(mut v, "memory", bytes(line.memory), memory_level(line.memory, s.host.memory_total), selected, st)
+                pill(mut v, "energy", energy(line.power), energy_level(line.power), selected, st)
+            }
+            network_pill(mut v, line.net, selected, st)
+        }
+        if open {
+            for place in sorted_procs(line.procs, s.sort) {
+                // Of the background processes, a search shows the ones it looks for.
+                if !s.query.is_empty() && line.kind == .Background && !line.procs[place].name.lower().contains(s.query) {
+                    continue
+                }
+                process_line(mut v, line.procs[place], s, room, st)
+            }
+        }
+    }
+}
+
+/// One process of an open group, its name where the group's name starts.
+priv fn process_line(mut v: ui.View<Msg>, proc: Proc, s: State, room: f32, st: Styles) {
+    let selected = s.selected == .Some(Line.Process { pid: proc.pid })
+    v.row("process ${proc.pid}", ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets.xy(S2, 0.0), style: if selected { st.row_selected } else { st.row } }) { mut v =>
+        v.on_click(.Click(.Process { pid: proc.pid }))
+        v.row("name", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: CHEVRON + S1 + ICON }, style: st.cut }) { mut v =>
+            let name = fit(mut v, proc.name, if selected { medium_font() } else { body_font() }, room - CHEVRON - S1 - ICON - 2.0 * S2)
+            after(mut v, "name", name, if selected { st.medium } else { st.second })
+        }
+        pill(mut v, "cpu", percent(proc.cpu), cpu_level(proc.cpu), selected, st)
+        // Processes gone hold no memory any more.
+        if proc.short_lived {
+            pill(mut v, "memory", "—", 0, selected, st)
+        } else {
+            pill(mut v, "memory", bytes(proc.memory), memory_level(proc.memory, s.host.memory_total), selected, st)
+        }
+        pill(mut v, "energy", energy(proc.power), energy_level(proc.power), selected, st)
+        network_pill(mut v, proc.net, selected, st)
+    }
+}
+
+/// What is known of a line's network; a dash when nothing is.
+priv fn network_pill(mut v: ui.View<Msg>, net: Option<f64>, selected: bool, st: Styles) {
+    if net is .Some(moved) {
+        pill(mut v, "network", rate(moved), net_level(moved), selected, st)
+    } else {
+        pill(mut v, "network", "—", 0, selected, st)
+    }
+}
+
+/// What is selected, and the action the window waits for. `room`: how wide the line is.
+priv fn foot(mut v: ui.View<Msg>, s: State, room: f32, st: Styles) {
+    let foot = s.foot()
+    let end = if foot.forced { "Force Quit" } else { "End Task" }
+    let details = if foot.open { "Hide Details" } else { "Details" }
+    let left = room - 2.0 * INSET - v.measure_text(end, medium_font()) - 2.0 * S3 - S2
+    if foot.details is .Some(_) {
+        left -= v.measure_text(details, medium_font()) + 2.0 * S3 + S2
+    }
+    let said = fit(mut v, foot.said, small_font(), left)
+    v.row("foot", ui.Box { h: .Fixed(FOOT), align: .Center, gap: S2, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+        v.row("said", ui.Box { h: .Fill, align: .Center, style: st.cut }) { mut v =>
+            v.text("text", said, st.small)
+        }
+        if foot.details is .Some(key) {
+            button(mut v, "details", details, false, .Some(Msg.Toggle { key: key.clone() }), st)
+        }
+        let send: Option<Msg> = if foot.end is .Some(end) { .Some(Msg.End { pid: end.pid, app: end.app }) } else { .None }
+        button(mut v, "end", end, true, move send, st)
+    }
+}

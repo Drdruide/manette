@@ -1,0 +1,21 @@
+/// Manette beside Activity Monitor, as measured: both windows in sight over the same 36 seconds.
+namespace pages
+
+/// One figure for both. `share`: Manette's, in hundredths of the other's.
+priv struct Bar { what: str, ours: str, theirs: str, share: u64 }
+
+priv const METHOD: str = "Measured on a MacBook Pro (M4 Pro, macOS 26.6), both windows open side by side for 36 seconds. The helpers are the processes of macOS each app has work for it: nettop for Manette, sysmond for Activity Monitor. Manette takes a reading every 2 seconds, Activity Monitor every 5. In memory it is the other way round: 75 MB for Manette once settled, as it draws its window with the graphics chip, and 47 MB for Activity Monitor."
+
+priv fn bars() -> str {
+    let all: Vec<Bar> = [
+        Bar { what: "the app", ours: "0.6 %", theirs: "2.6 %", share: 24 }
+        Bar { what: "with its helpers", ours: "1.2 %", theirs: "4.0 %", share: 29 }
+    ]
+    let rows = ""
+    let at: u64 = 0
+    for bar in all {
+        rows.push("<tr><td>${bar.what}</td><td class=\"bar\"><span style=\"--of:${bar.share}%;--i:${at}\"></span></td><td class=\"n ours\" data-of=\"Manette\">${bar.ours}</td><td data-of=\"Activity Monitor\">${bar.theirs}</td></tr>\n")
+        at += 1
+    }
+    rows
+}

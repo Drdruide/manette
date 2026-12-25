@@ -1,0 +1,324 @@
+/// The look every part of the window shares: the grid, the colours, the styles, the small parts.
+namespace manette
+
+/// One grid for everything: spacing from one scale, every line of content 20 points from the edge
+/// of its pane, the selection drawn 12 points from it, so that what it holds still lands on the 20.
+priv const S1: f32 = 4.0
+priv const S2: f32 = 8.0
+priv const S3: f32 = 12.0
+priv const S4: f32 = 16.0
+priv const S6: f32 = 24.0
+priv const INSET: f32 = 20.0
+priv const BEHIND: f32 = 12.0
+pub const SIDEBAR: f32 = 200.0
+priv const TOOLBAR: f32 = 52.0
+priv const STATUS: f32 = 44.0
+priv const HEAD: f32 = 32.0
+priv const GROUP: f32 = 28.0
+priv const ROW: f32 = 36.0
+priv const FOOT: f32 = 52.0
+/// A button, the search field.
+priv const CONTROL: f32 = 28.0
+priv const COLUMN: f32 = 100.0
+priv const PILL: f32 = 26.0
+priv const ICON: f32 = 20.0
+pub const SEARCH: f32 = 180.0
+/// The chevron that opens a line, and what follows it 4 points further.
+priv const CHEVRON: f32 = 14.0
+
+/// The look: one flat surface, hairlines, and graphite, the app's colour, behind every number at
+/// the strength of its load. Light or dark, following the system.
+priv struct Look {
+    window: ui.Color
+    ink: ui.Color
+    ink_2: ui.Color
+    muted: ui.Color
+    rule: ui.Color
+    good: ui.Color
+    /// The sidebar's ground, and its tabs.
+    side: ui.Color
+    side_selected: ui.Color
+    side_hover: ui.Color
+    /// The load of the Mac: the bars of the sidebar with the empty part of them, the graphs with
+    /// what is under them.
+    graphite: ui.Color
+    track: ui.Color
+    under: ui.Color
+    /// The card of a process, its edge, and the grey tag on it.
+    card: ui.Color
+    card_edge: ui.Color
+    tag: ui.Color
+    row_hover: ui.Color
+    row_selected: ui.Color
+    /// What can be clicked or typed in: fields, buttons.
+    fill: ui.Color
+    fill_hover: ui.Color
+    /// The one action the window waits for.
+    accent: ui.Color
+    accent_hover: ui.Color
+    tile: ui.Color
+    tile_mark: ui.Color
+    /// Behind a number, by its load: on a line, and on the line selected.
+    heat: [ui.Color; 5]
+    heat_selected: [ui.Color; 5]
+}
+
+priv fn solid(rgb: u32) -> ui.Color {
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+/// No colour: what stands behind shows.
+priv fn clear() -> ui.Color {
+    ui.Color.from_rgb(0x000000, 0.0)
+}
+
+/// The load of a number, 0 (nothing to see) to 4 (the heaviest): graphite at five strengths behind
+/// it, its text always ink, so that no cell shouts and the colour sits evenly over the table.
+priv const HEAT: [f32; 5] = [0.07, 0.16, 0.28, 0.44, 0.64]
+
+/// Graphite at five strengths over a ground. The colours that tint are mixed here, as the eye
+/// reads them (in sRGB), and drawn solid: the window mixes what is see-through in linear light,
+/// where a little white over the dark window comes out far too bright.
+priv fn heat_over(ground: ui.Color, graphite: ui.Color, strength: f32) -> [ui.Color; 5] {
+    [
+        ground.over_srgb(graphite, HEAT[0] * strength)
+        ground.over_srgb(graphite, HEAT[1] * strength)
+        ground.over_srgb(graphite, HEAT[2] * strength)
+        ground.over_srgb(graphite, HEAT[3] * strength)
+        ground.over_srgb(graphite, HEAT[4] * strength)
+    ]
+}
+
+priv fn look_of(dark: bool) -> Look {
+    if dark {
+        let window = solid(0x1E1E20)
+        let white = solid(0xFFFFFF)
+        let graphite = solid(0xD1D1D6)
+        let side = solid(0x252527)
+        let row_selected = window.over_srgb(white, 0.07)
+        Look {
+            window
+            ink: solid(0xF2F2F4)
+            ink_2: solid(0xC7C7CC)
+            muted: solid(0x98989F)
+            rule: solid(0x2F2F32)
+            good: solid(0x4ADE80)
+            side
+            side_selected: side.over_srgb(white, 0.08)
+            side_hover: side.over_srgb(white, 0.04)
+            graphite
+            track: side.over_srgb(white, 0.12).over_srgb(graphite, 0.2)
+            under: window.over_srgb(graphite, 0.12)
+            card: solid(0x2C2C2F)
+            card_edge: solid(0x3F3F43)
+            tag: solid(0x3A3A3D)
+            row_hover: window.over_srgb(white, 0.04)
+            row_selected
+            fill: solid(0x2C2C2F)
+            fill_hover: solid(0x38383C)
+            accent: solid(0x0A84FF)
+            accent_hover: solid(0x3395FF)
+            tile: solid(0x424245)
+            tile_mark: solid(0xC7C7CC)
+            heat: heat_over(window, white, 0.3)
+            heat_selected: heat_over(row_selected, white, 0.3)
+        }
+    } else {
+        let window = solid(0xFFFFFF)
+        let black = solid(0x000000)
+        let graphite = solid(0x3A3A3F)
+        let side = solid(0xF6F6F8)
+        let row_selected = window.over_srgb(black, 0.05)
+        Look {
+            window
+            ink: solid(0x1D1D1F)
+            ink_2: solid(0x4A4A4F)
+            muted: solid(0x6E6E73)
+            rule: solid(0xEBEBED)
+            good: solid(0x22A34A)
+            side
+            side_selected: side.over_srgb(black, 0.06)
+            side_hover: side.over_srgb(black, 0.03)
+            graphite
+            track: side.over_srgb(black, 0.08).over_srgb(graphite, 0.2)
+            under: window.over_srgb(graphite, 0.12)
+            card: solid(0xFFFFFF)
+            card_edge: solid(0xDEDEE1)
+            tag: solid(0xF2F2F4)
+            row_hover: window.over_srgb(black, 0.03)
+            row_selected
+            fill: solid(0xF2F2F4)
+            fill_hover: solid(0xE8E8EB)
+            accent: solid(0x0071E3)
+            accent_hover: solid(0x0064CC)
+            tile: solid(0xEDEDF0)
+            tile_mark: solid(0x8E8E93)
+            heat: heat_over(window, graphite, 0.38)
+            heat_selected: heat_over(row_selected, graphite, 0.38)
+        }
+    }
+}
+
+priv fn body_font() -> ui.Font {
+    ui.Font.sized(13.0, ui.FACE_REGULAR)
+}
+
+priv fn medium_font() -> ui.Font {
+    ui.Font.sized(13.0, ui.FACE_MEDIUM)
+}
+
+priv fn semibold_font() -> ui.Font {
+    ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+}
+
+priv fn small_font() -> ui.Font {
+    ui.Font.sized(12.0, ui.FACE_REGULAR)
+}
+
+/// What is left of a button that takes no click.
+priv const FADED: f32 = 0.45
+
+/// The styles of a frame.
+priv struct Styles {
+    look: Look
+    text: ui.StyleId
+    medium: ui.StyleId
+    semibold: ui.StyleId
+    second: ui.StyleId
+    muted: ui.StyleId
+    small: ui.StyleId
+    small_on: ui.StyleId
+    small_figure: ui.StyleId
+    caption: ui.StyleId
+    title: ui.StyleId
+    /// The figure of a tile of the Performance tab.
+    figure: ui.StyleId
+    on_accent: ui.StyleId
+    row: ui.StyleId
+    row_selected: ui.StyleId
+    /// What holds names: cut at its edge, so that a long one never runs under the numbers.
+    cut: ui.StyleId
+    tile: ui.StyleId
+    rule: ui.StyleId
+    field: ui.StyleId
+    /// What is typed in a field, and what the field says while it is empty.
+    typed: ui.StyleId
+    untyped: ui.StyleId
+    button: ui.StyleId
+    primary: ui.StyleId
+    primary_off: ui.StyleId
+    on_accent_off: ui.StyleId
+    /// The pills of a line, and of the line selected.
+    pills: [ui.StyleId; 5]
+    pills_selected: [ui.StyleId; 5]
+}
+
+priv fn styles_of(mut v: ui.View<Msg>, move look: Look) -> Styles {
+    let body = body_font()
+    Styles {
+        text: v.style(ui.Style { color: .Some(look.ink), font: body })
+        medium: v.style(ui.Style { color: .Some(look.ink), font: medium_font() })
+        semibold: v.style(ui.Style { color: .Some(look.ink), font: semibold_font() })
+        second: v.style(ui.Style { color: .Some(look.ink_2), font: body })
+        muted: v.style(ui.Style { color: .Some(look.muted), font: body })
+        small: v.style(ui.Style { color: .Some(look.muted), font: small_font() })
+        small_on: v.style(ui.Style { color: .Some(look.ink), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+        small_figure: v.style(ui.Style { color: .Some(look.ink), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+        caption: v.style(ui.Style { color: .Some(look.muted), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+        title: v.style(ui.Style { color: .Some(look.ink), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+        figure: v.style(ui.Style { color: .Some(look.ink), font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) })
+        on_accent: v.style(ui.Style { color: .Some(solid(0xFFFFFF)), font: medium_font() })
+        row: v.style(ui.Style { radius: 8.0, hover_bg: .Some(look.row_hover) })
+        row_selected: v.style(ui.Style { radius: 8.0, bg: .Some(look.row_selected) })
+        cut: v.style(ui.Style { clip_children: true })
+        tile: v.style(ui.Style { radius: 5.0, bg: .Some(look.tile), color: .Some(look.tile_mark) })
+        rule: v.style(ui.Style { bg: .Some(look.rule) })
+        field: v.style(ui.Style { radius: 8.0, bg: .Some(look.fill), clip_children: true })
+        typed: v.style(ui.Style { color: .Some(look.ink), caret_ink: .Some(look.accent), font: body, bg: .Some(clear()), pad: ui.Insets.zero() })
+        untyped: v.style(ui.Style { color: .Some(look.muted), caret_ink: .Some(look.accent), font: body, bg: .Some(clear()), pad: ui.Insets.zero() })
+        button: v.style(ui.Style { radius: 8.0, bg: .Some(look.fill), hover_bg: .Some(look.fill_hover) })
+        primary: v.style(ui.Style { radius: 8.0, bg: .Some(look.accent), hover_bg: .Some(look.accent_hover) })
+        primary_off: v.style(ui.Style { radius: 8.0, bg: .Some(look.window.over_srgb(look.accent, FADED)) })
+        on_accent_off: v.style(ui.Style { color: .Some(look.window.over_srgb(solid(0xFFFFFF), FADED)), font: medium_font() })
+        pills: pill_styles(mut v, look.heat)
+        pills_selected: pill_styles(mut v, look.heat_selected)
+        look
+    }
+}
+
+priv fn pill_styles(mut v: ui.View<Msg>, heat: [ui.Color; 5]) -> [ui.StyleId; 5] {
+    [
+        v.style(ui.Style { radius: 6.0, bg: .Some(heat[0]) })
+        v.style(ui.Style { radius: 6.0, bg: .Some(heat[1]) })
+        v.style(ui.Style { radius: 6.0, bg: .Some(heat[2]) })
+        v.style(ui.Style { radius: 6.0, bg: .Some(heat[3]) })
+        v.style(ui.Style { radius: 6.0, bg: .Some(heat[4]) })
+    ]
+}
+
+/// A hairline across what it is in.
+priv fn rule(mut v: ui.View<Msg>, key: str, st: Styles) {
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: st.rule })
+}
+
+/// A text cut to `room` points, an ellipsis at its end when some of it is left out.
+priv fn fit(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    if v.measure_text(text, font) <= room {
+        return text.clone()
+    }
+    let ends: Vec<u64> = [at for (at, _char) in text.char_indices()]
+    // How many characters fit with the ellipsis: between `fits`, which do, and `most`.
+    let fits: u64 = 0
+    let most = ends.len()
+    while most > fits + 1 {
+        let middle = (fits + most) / 2
+        if v.measure_text(shortened(text, ends[middle]), font) <= room {
+            fits = middle
+        } else {
+            most = middle
+        }
+    }
+    shortened(text, if fits < ends.len() { ends[fits] } else { 0 })
+}
+
+priv fn shortened(text: str, end: u64) -> str {
+    "${text[0..end].trim_end()}…"
+}
+
+/// A button: flat grey, or blue for the one action the window waits for. With nothing to send, it
+/// fades and takes no click.
+priv fn button(mut v: ui.View<Msg>, key: str, label: str, primary: bool, move send: Option<Msg>, st: Styles) {
+    let (style, ink) = if !primary { (st.button, st.medium) } else if send is .Some(_) { (st.primary, st.on_accent) } else { (st.primary_off, st.on_accent_off) }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(CONTROL), align: .Center, justify: .Center, pad: ui.Insets.xy(S3, 0.0), style }) { mut v =>
+        match move send {
+            .Some(msg) => v.on_click(move msg)
+            .None => {}
+        }
+        v.text("label", label, ink)
+    }
+}
+
+/// A text 8 points after what stands before it on a line.
+priv fn after(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId) {
+    v.row(key, ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { left: S2 } }) { mut v =>
+        v.text("text", text, style)
+    }
+}
+
+/// The tile in place of an icon for what macOS runs.
+priv fn tile(mut v: ui.View<Msg>, glyph: str, st: Styles) {
+    v.row("tile", ui.Box { w: .Fixed(ICON), h: .Fixed(ICON), align: .Center, justify: .Center, style: st.tile }) { mut v =>
+        v.icon("glyph", glyph, ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec { tint: .Color(st.look.tile_mark) })
+    }
+}
+
+/// A number on its pill: as wide as its column, 4 points from the next one, graphite at the
+/// strength of its load behind it. `selected`: on the line selected, whose ground is another.
+priv fn pill(mut v: ui.View<Msg>, key: str, value: str, level: u8, selected: bool, st: Styles) {
+    let load = std.num.min(level, 4).to_u64()
+    v.row(key, ui.Box { w: .Fixed(COLUMN), h: .Fill, align: .Center, pad: ui.Insets { left: S1 } }) { mut v =>
+        v.row("pill", ui.Box { h: .Fixed(PILL), align: .Center, justify: .End, pad: ui.Insets.xy(S2, 0.0), style: if selected { st.pills_selected[load] } else { st.pills[load] } }) { mut v =>
+            v.text("value", value, if value == "—" { st.muted } else if level >= 4 { st.medium } else { st.text })
+        }
+    }
+}

@@ -1,0 +1,410 @@
+/// What the window shows, and what each click does to it.
+namespace manette
+
+@derive(Copy, Eq)
+pub enum Column {
+    Name
+    Cpu
+    Memory
+    Energy
+    Network
+}
+
+@derive(Copy, Eq)
+pub enum Tab {
+    Apps
+    Performance
+}
+
+/// A line of the table: a group's, by its key, or one process of an open group.
+@derive(Eq)
+pub enum Line {
+    Group { key: str }
+    Process { pid: i32 }
+}
+
+@derive(Eq)
+pub enum Msg {
+    Sort { by: Column }
+    /// The window changed: its size, in points, its screen, full screen or not.
+    Changed { width: f32, height: f32 }
+    /// There is a reading to show, or the window can be seen again, or no more.
+    Woken
+    Show { tab: Tab }
+    /// A click on a line: it is selected, and opened or closed by a second click right after.
+    Click { line: Line }
+    /// A click on a line's chevron, or on Details: the line opens on its processes, or closes.
+    Toggle { key: str }
+    /// End Task, or Quit in the sentence. `app`: an app, asked to quit as the Dock asks.
+    End { pid: i32, app: bool }
+    /// What the search field holds now.
+    Search { typed: str }
+    /// Command-F: to the search field, from either tab.
+    Find
+    /// A click on the info button of a line: the card that says what it is.
+    Explain { info: Info }
+    CloseCard
+    /// Learn more, on the card: the page of the site about a process.
+    LearnMore { name: str }
+    /// The switch under the shortcut: whether macOS opens Manette when the user logs in.
+    AtLogin { open: bool }
+}
+
+/// A line whose card is open, and where its info button is in the window, in points.
+@derive(Eq)
+pub struct Info {
+    key: str
+    left: f32
+    top: f32
+    bottom: f32
+}
+
+/// Something asked to end, and when.
+@derive(Copy)
+priv struct Asked {
+    pid: i32
+    at: u64
+}
+
+/// The last click on a line, and when.
+priv struct Clicked {
+    line: Line
+    at: u64
+}
+
+pub struct State {
+    /// The last reading: the Mac's totals, its lines, and the minute before.
+    host: Host
+    grouped: Grouped
+    history: History
+    /// The monotonic clock at the last reading shown, in nanoseconds.
+    read_at: u64 = 0
+    /// Whether any part of the window can be seen: nothing is read while none can.
+    seen: bool = true
+    /// Readable when that may have changed, and when there is a reading to show.
+    watch: i32 = -1
+    /// Whether what is seen is followed: a picture is taken of a window nobody can see too.
+    follows: bool = true
+    tab: Tab = .Apps
+    info: Option<Info> = .None
+    sort: Column = .Cpu
+    /// Whether the system's appearance is dark.
+    dark: bool = false
+    /// An appearance chosen on the command line (captures), instead of the system's.
+    forced: Option<bool> = .None
+    /// The size of the window, in points: the one it opens at, then the one macOS last said. The
+    /// drawing reads it here and not from the view, which could not be laid out again while the
+    /// user drags the window's edge.
+    width: f32 = WIDTH
+    height: f32 = HEIGHT
+    /// Where the window's three buttons (close, minimize, zoom) are, measured on the window itself:
+    /// the right edge of the last one and their middle, in points from the window's top left.
+    /// Until measured, where macOS puts them in a window with a toolbar.
+    buttons: Buttons = Buttons {}
+    selected: Option<Line> = .None
+    /// The keys of the lines open on their processes.
+    expanded: Set<str>
+    /// What the search field holds, and the same without the spaces around it, in lower case: what
+    /// the names are looked for.
+    typed: str = ""
+    query: str = ""
+    /// What was asked to end: asked again within half a minute, it is made to, as Force Quit does.
+    asked: Vec<Asked> = []
+    clicked: Option<Clicked> = .None
+    /// How long macOS waits for the second click of a double click: the user's own setting.
+    double_click_ns: u64 = 500_000_000
+    /// Whether Control-Shift-Escape opens Manette from any app.
+    shortcut: bool = false
+    /// Whether macOS opens Manette when the user logs in, for the shortcut to be there at once.
+    at_login: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct Buttons {
+    /// Whether the window shows them: not in full screen.
+    shown: bool = true
+    right: f32 = 72.0
+    middle: f32 = 26.0
+}
+
+/// Where the window's buttons are now. Unchanged while the window is not open.
+pub fn State.find_buttons(mut s: State) -> bool needs { AppKit } {
+    let right: f64 = 0.0
+    let middle: f64 = 0.0
+    let found = if AppKit.window_buttons(mut right, mut middle) == 1 {
+        Buttons { shown: true, right: right.to_f32(), middle: middle.to_f32() }
+    } else {
+        Buttons { shown: false, ..s.buttons }
+    }
+    let changed = found != s.buttons
+    s.buttons = found
+    changed
+}
+
+/// Where the part of the title bar kept still is: presses in it do not move the window.
+@derive(Copy)
+pub struct Still {
+    left: f64 = 0.0
+    top: f64 = 0.0
+    height: f64 = 0.0
+}
+
+/// The search field is in the title bar, where a press moves the window: not on the field, where
+/// text is selected by dragging. `.None` while the window is not open, or in full screen.
+pub fn keep_search_still(tab: Tab) -> Option<Still> needs { AppKit } {
+    let still = Still {}
+    let width = if tab == .Apps { (SEARCH + INSET).to_f64() } else { 0.0 }
+    if AppKit.keep_still(width, mut still.left, mut still.top, mut still.height) == 1 {
+        .Some(still)
+    } else {
+        .None
+    }
+}
+
+/// The key of the app or the process of macOS with this name (captures).
+pub fn State.key_named(s: State, name: str) -> Option<str> {
+    for line in s.grouped.apps {
+        if line.name == name {
+            return .Some(line.key.clone())
+        }
+    }
+    for line in s.grouped.system {
+        if line.name == name {
+            return .Some(line.key.clone())
+        }
+    }
+    if name == "background" && s.grouped.background.procs.len() > 0 {
+        return .Some(s.grouped.background.key.clone())
+    }
+    .None
+}
+
+pub fn State.start() -> State needs { Kernel, AppKit } {
+    let state = State.of(Grouped.new(), Host {})
+    state.dark = AppKit.dark() == 1
+    state.double_click_ns = (AppKit.double_click() * 1_000_000_000.0).to_u64()
+    state
+}
+
+/// A window on these lines and these totals.
+pub fn State.of(move grouped: Grouped, move host: Host) -> State {
+    State { host, grouped, history: History {}, expanded: Set.new() }
+}
+
+/// Whether a reading was shown yet.
+pub fn State.has_read(s: State) -> bool {
+    s.host.cores > 0
+}
+
+/// What was asked to end is asked more firmly for this long.
+priv const ASKED_NS: u64 = 30_000_000_000
+
+/// A new reading to show: its lines, its totals, and one more point on the graphs.
+pub fn State.show(mut s: State, move reading: Shown) {
+    // The graphs are the last minute: after a pause, what they held is older, and they start again.
+    if reading.at.saturating_sub(s.read_at) > 3 * INTERVAL_NS {
+        s.history = History {}
+    }
+    s.read_at = reading.at
+    s.asked.retain { asked => reading.at.saturating_sub(asked.at) < ASKED_NS }
+    s.history.push(reading.host)
+    s.grouped = reading.grouped
+    s.host = reading.host
+    // The card of a line that is gone.
+    if s.info is .Some(info) && s.explained(info.key) is .None {
+        s.info = .None
+    }
+}
+
+/// Reads nothing while nobody can see the window: covered, minimized, hidden, on another Space, or
+/// the display asleep. A task manager left open must cost nothing.
+pub fn State.look(mut s: State, seen: bool, orders: std.sync.Channel<Order>) {
+    if seen == s.seen {
+        return
+    }
+    s.seen = seen
+    let _sent = orders.try_send(if seen { Order.Watch } else { Order.Pause })
+}
+
+/// What the process of a line is, for those of macOS people wonder about.
+pub fn State.explained(s: State, key: str) -> Option<Explanation> {
+    for line in s.grouped.system {
+        if line.key == key {
+            return explain(line.name)
+        }
+    }
+    .None
+}
+
+/// The other tab, without the card of a line of this one.
+pub fn State.go(mut s: State, tab: Tab) {
+    s.tab = tab
+    s.info = .None
+}
+
+/// A click on a line selects it; a second one right after opens or closes it, as a double click.
+pub fn State.click(mut s: State, move line: Line, now: u64) {
+    let again = false
+    if s.clicked is .Some(last) {
+        again = last.line == line && now.saturating_sub(last.at) <= s.double_click_ns
+    }
+    if again {
+        s.clicked = .None
+        if line is .Group(key) && s.expandable(key) {
+            s.toggle(key)
+        }
+    } else {
+        s.clicked = .Some(Clicked { line: line.clone(), at: now })
+    }
+    s.selected = .Some(line)
+}
+
+pub fn State.toggle(mut s: State, key: str) {
+    if !s.expanded.remove(key) {
+        let _new = s.expanded.insert(key.clone())
+    }
+}
+
+/// A line opens when it holds more than itself: an app with helpers, the background processes.
+priv fn opens(line: Group) -> bool {
+    line.procs.len() > 1 || line.kind == .Background
+}
+
+pub fn State.expandable(s: State, key: str) -> bool {
+    for line in s.grouped.apps {
+        if line.key == key {
+            return opens(line)
+        }
+    }
+    for line in s.grouped.system {
+        if line.key == key {
+            return opens(line)
+        }
+    }
+    s.grouped.background.key == key
+}
+
+pub fn State.search(mut s: State, move typed: str) {
+    s.query = typed.trim().lower()
+    s.typed = typed
+}
+
+pub fn State.was_asked(s: State, pid: i32) -> bool {
+    for asked in s.asked {
+        if asked.pid == pid {
+            return true
+        }
+    }
+    false
+}
+
+/// Quits an app (it may ask to save first), or ends a process. Asked again within half a minute,
+/// it is made to, as Force Quit does.
+pub fn State.end(mut s: State, pid: i32, app: bool) needs { AppKit, std.sys.Clock, std.sys.Process } {
+    let force = s.was_asked(pid)
+    let _sent = if app { quit_app(pid, force) } else { end_process(pid, force) }
+    s.asked.retain { asked => asked.pid != pid }
+    s.asked.push(Asked { pid, at: std.sys.Clock.now() })
+}
+
+/// What the line selected stands for, and what ending it does.
+@derive(Eq)
+pub enum Target {
+    Nothing
+    App { pid: i32, name: str, helpers: u64 }
+    Process { pid: i32, name: str, own: bool }
+    /// The line of an app's processes gone since the last reading.
+    Gone
+    Background { count: u64 }
+}
+
+priv fn process_in(line: Group, pid: i32) -> Option<Target> {
+    for proc in line.procs {
+        if proc.pid == pid {
+            return .Some(if proc.short_lived { Target.Gone } else { Target.Process { pid, name: proc.name.clone(), own: proc.own } })
+        }
+    }
+    .None
+}
+
+pub fn State.target(s: State) -> Target {
+    let .Some(selected) = s.selected.clone() else {
+        return .Nothing
+    }
+    match move selected {
+        .Process(pid) => {
+            for line in s.grouped.apps {
+                if process_in(line, pid) is .Some(target) {
+                    return target
+                }
+            }
+            for line in s.grouped.system {
+                if process_in(line, pid) is .Some(target) {
+                    return target
+                }
+            }
+            process_in(s.grouped.background, pid) ?? Target.Nothing
+        }
+        .Group(key) => {
+            for app in s.grouped.apps {
+                if app.key == key {
+                    return .App { pid: app.pid ?? 0, name: app.name.clone(), helpers: app.helpers() }
+                }
+            }
+            for line in s.grouped.system {
+                if line.key == key {
+                    return .Process { pid: line.pid ?? 0, name: line.name.clone(), own: line.endable() }
+                }
+            }
+            if key == s.grouped.background.key && s.grouped.background.procs.len() > 0 {
+                return .Background { count: s.grouped.background.procs.len() }
+            }
+            .Nothing
+        }
+    }
+}
+
+/// What End Task ends: a process, and whether it is an app.
+@derive(Copy, Eq)
+pub struct Ending {
+    pid: i32
+    app: bool
+}
+
+/// The foot of the window: what is selected, and the action the window waits for.
+pub struct Foot {
+    said: str
+    end: Option<Ending> = .None
+    /// Whether it was asked to end already: the button makes it.
+    forced: bool = false
+    /// The line Details opens on its processes, and whether it is open.
+    details: Option<str> = .None
+    open: bool = false
+}
+
+pub fn State.foot(s: State) -> Foot {
+    let foot = match s.target() {
+        .Nothing => Foot { said: "Select an app to end it." }
+        .App { pid, name, helpers } => {
+            let said = if helpers == 0 { name } else if helpers == 1 { "${name} and 1 helper process" } else { "${name} and ${helpers} helper processes" }
+            Foot { said, end: .Some(Ending { pid, app: true }) }
+        }
+        .Process { pid, name, own } => {
+            if own {
+                Foot { said: name, end: .Some(Ending { pid, app: false }) }
+            } else {
+                Foot { said: "${name} is part of macOS and can't be ended." }
+            }
+        }
+        .Gone => Foot { said: "Processes that started and ended since the last reading. Nothing is left to end." }
+        .Background { count } => Foot { said: "${count} background processes. Open the line to end one." }
+    }
+    if foot.end is .Some(end) {
+        foot.forced = s.was_asked(end.pid)
+    }
+    if s.selected is .Some(line) && line is .Group(key) && s.expandable(key) {
+        foot.details = .Some(key.clone())
+        foot.open = s.expanded.contains_str(key)
+    }
+    foot
+}

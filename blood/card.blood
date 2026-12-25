@@ -1,0 +1,89 @@
+/// The card that says what a process of macOS is, whether to worry and whether it can be ended.
+namespace manette
+
+/// The info button at the end of a name, with the 8 points before it.
+priv const INFO: f32 = S2 + INFO_SIDE
+priv const INFO_SIDE: f32 = 20.0
+
+/// Opens the card of its line, by a click, or Return and Space when it has the keyboard.
+priv fn info_button(mut v: ui.View<Msg>, line: Group, st: Styles) {
+    v.spacer("before info", .Fixed(S2 - 2.0), .Fixed(1.0))
+    v.row("info", ui.Box { w: .Fixed(INFO_SIDE), h: .Fixed(INFO_SIDE), align: .Center, justify: .Center }) { mut v =>
+        v.icon("glyph", "info.circle", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { tint: .Color(st.look.accent) })
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button, .. } => if button == .Left { .Take } else { .Pass }
+            .Up { .. } => if e.x >= 0.0 && e.x <= e.rect.w && e.y >= 0.0 && e.y <= e.rect.h { .Send(open_card(line.key, e.rect)) } else { .Take }
+            .Key { key, .. } => if key == .Enter || key == .Space { .Send(open_card(line.key, e.rect)) } else { .Pass }
+            _ => .Pass
+        }
+    }
+    v.describe(0, "What ${line.name} is")
+}
+
+priv fn open_card(key: str, at: ui.Rect) -> Msg {
+    .Explain(Info { key: key.clone(), left: at.x, top: at.y, bottom: at.bottom() })
+}
+
+/// The card, 264 points of text and 14 around it.
+priv const TEXT: f32 = 264.0
+priv const AROUND: f32 = 14.0
+/// More than the tallest card: under this much room below its button, it opens above.
+priv const TALLEST: f32 = 150.0
+
+/// The card open, over the window: a click anywhere else, or Escape, closes it.
+priv fn card(mut v: ui.View<Msg>, s: State, st: Styles) {
+    let .Some(info) = s.info else {
+        return
+    }
+    let .Some(said) = s.explained(info.key) else {
+        return
+    }
+    let left = std.num.clamp(info.left - AROUND, S3, std.num.max(s.width - TEXT - 2.0 * AROUND - S3, S3))
+    let below = info.bottom + S1 + TALLEST <= s.height
+    let over = v.style(ui.Style { overlay: true, blocks_input: true })
+    let ground = v.style(ui.Style {
+        overlay: true
+        bg: .Some(st.look.card)
+        border: .Some(st.look.card_edge)
+        border_w: 1.0
+        radius: 10.0
+        shadow_blur: 18.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.18
+        pad: ui.Insets.all(AROUND)
+    })
+    let tag = v.style(ui.Style { radius: 4.0, bg: .Some(st.look.tag) })
+    let link = v.style(ui.Style { color: .Some(st.look.accent), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+    let owner = v.style(ui.Style { color: .Some(st.look.ink_2), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+    v.stack("card", ui.Box { h: .Fill, style: over }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseCard)
+        v.rect("around", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(clear()) }) })
+        v.on_click(.CloseCard)
+        let pad = if below { ui.Insets { left, top: info.bottom + S1 } } else { ui.Insets { left, bottom: s.height - info.top + S1 } }
+        v.col("place", ui.Box { h: .Fill, justify: if below { .Start } else { .End }, pad }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(TEXT + 2.0 * AROUND), style: ground }) { mut v =>
+                v.row("head", ui.Box { align: .Center, gap: S2 }) { mut v =>
+                    v.text("name", said.name, st.semibold)
+                    v.row("tag", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: tag }) { mut v =>
+                        v.text("owner", said.owner, owner)
+                    }
+                }
+                v.spacer("over the text", .Fixed(1.0), .Fixed(S1))
+                v.text_box("text", said.text, .Fill, .Hug, st.second)
+                v.spacer("under the text", .Fixed(1.0), .Fixed(S3))
+                v.row("verdict", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    v.icon("glyph", "checkmark.circle", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { tint: .Color(st.look.good) })
+                    v.text("text", said.verdict, st.small_on)
+                    v.spacer("between", .Fill, .Fixed(1.0))
+                    v.row("learn more", ui.Box { w: .Hug }) { mut v =>
+                        v.on_click(.LearnMore(said.name.clone()))
+                        v.describe(0, "Learn more about ${said.name}")
+                        v.text("text", "Learn more", link)
+                    }
+                }
+            }
+        }
+    }
+}

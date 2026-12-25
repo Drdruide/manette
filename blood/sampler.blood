@@ -1,0 +1,79 @@
+/// A reading of the Mac: every process with its share of the processor, its memory, its power and
+/// its network, and the machine's totals.
+namespace manette
+
+pub struct Snapshot {
+    procs: Vec<Proc>
+    host: Host
+}
+
+pub struct Sampler {
+    procs: Reader
+    machine: MachineReader
+    net: NetReader
+}
+
+pub fn Sampler.new() -> Sampler {
+    Sampler { procs: Reader.new(), machine: MachineReader.new(), net: NetReader.new() }
+}
+
+/// Before a pause: what runs between two readings is ended. The next reading starts it again.
+pub fn Sampler.pause(mut s: Sampler) needs { Machine } {
+    s.net.stop()
+}
+
+/// Shares and rates are over the time since the last reading: the first one, and the first after a
+/// pause, only start them.
+pub fn Sampler.read(mut s: Sampler) -> Snapshot needs { Kernel, Machine, std.sys.Clock, std.sys.Process } {
+    let host = s.machine.read()
+    let procs = s.procs.read(host.cores)
+    if s.net.read() {
+        for proc in mut procs {
+            // The kernel's own traffic is counted when `nettop` lists it, and not known otherwise.
+            let known = proc.pid != KERNEL_PID || s.net.samples.moved.contains(KERNEL_PID)
+            if !proc.short_lived && known {
+                proc.net = s.net.samples.rate(proc.pid)
+            }
+        }
+    }
+    complete(mut procs, mut host)
+    Snapshot { procs, host }
+}
+
+/// What a reading leaves out, taken from the rest of it.
+pub fn complete(mut procs: Vec<Proc>, mut host: Host) {
+    let cpu: f64 = 0.0
+    let power: f64 = 0.0
+    let kernel = false
+    for proc in procs {
+        cpu += proc.cpu
+        power += proc.power
+        kernel = kernel || proc.pid == KERNEL_PID
+    }
+    // Where the kernel's ledger cannot be read, it is given what no process accounts for.
+    if !kernel {
+        let left = std.num.max(host.cpu - cpu, 0.0)
+        let drawn = estimated_power(left, host.cores)
+        power += drawn
+        procs.push(Proc { pid: KERNEL_PID, ppid: 0, name: "kernel_task", cpu: left, power: drawn })
+    }
+    // A Mac whose power nothing measures: the processes' own, added up.
+    if host.power is .None {
+        host.power_estimated = .Some(power)
+    }
+}
+
+test "a kernel that cannot be read is given what no process accounts for" {
+    let procs: Vec<Proc> = [Proc { pid: 10, ppid: 1, name: "a", cpu: 0.2, power: 1.5 }, Proc { pid: 11, ppid: 1, name: "b", cpu: 0.1, power: 0.5 }]
+    let host = Host { cores: 10, cpu: 0.45 }
+    complete(mut procs, mut host)
+    assert procs.len() == 3 && procs[2].pid == KERNEL_PID && near(procs[2].cpu, 0.15)
+    // 2 W for the two, and a core and a half busy at 2 W each.
+    assert near(host.watts(), 5.0)
+    // Read, it is left as it is; and a power measured is not estimated.
+    let read: Vec<Proc> = [Proc { pid: KERNEL_PID, ppid: 0, name: "kernel_task", cpu: 0.05 }]
+    let measured = Host { cpu: 0.45, power: .Some(7.0) }
+    complete(mut read, mut measured)
+    assert read.len() == 1 && near(read[0].cpu, 0.05)
+    assert measured.power_estimated is .None && near(measured.watts(), 7.0)
+}

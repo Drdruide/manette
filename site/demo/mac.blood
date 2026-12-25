@@ -1,0 +1,199 @@
+/// An imaginary Mac: a few apps, one of them heavy, what macOS runs behind them, and figures that
+/// move a little from one reading to the next.
+namespace demo
+
+/// Something that runs: its name, its processes, and what it uses at rest.
+priv struct Program {
+    name: str
+    pid: i32
+    /// Processes, its own included.
+    count: u64
+    /// Share of the whole processor.
+    cpu: f64
+    /// Megabytes.
+    memory: u64
+    /// Bytes a second.
+    net: f64 = 0.0
+    running: bool = true
+}
+
+priv const CORES: u64 = 10
+priv const MEGABYTE: u64 = 1_000_000
+priv const MEMORY: u64 = 17_179_869_184
+/// What macOS keeps for itself, in no process's figure.
+priv const WIRED: u64 = 2_900
+/// Watts of the whole Mac at rest, and of its processor fully busy.
+priv const RESTING: f64 = 4.2
+priv const BUSY: f64 = 34.0
+
+pub struct Mac {
+    apps: Vec<Program>
+    system: Vec<Program>
+    /// The state of the figures' small moves.
+    seed: u64 = 20_261_225
+    /// Readings so far.
+    readings: u64 = 0
+}
+
+priv const BEHIND: [str; 24] = [
+    "distnoted", "cfprefsd", "trustd", "secd", "nsurlsessiond", "rapportd", "sharingd", "identityservicesd",
+    "accountsd", "usernoted", "pboard", "lsd", "knowledge-agent", "suggestd", "routined", "imagent",
+    "ControlCenter", "Dock", "SystemUIServer", "NotificationCenter", "UserEventAgent", "AirPlayUIAgent", "TextInputMenuAgent", "universalaccessd"
+]
+
+pub fn Mac.new() -> Mac {
+    Mac {
+        apps: [
+            Program { name: "Video Editor", pid: 901, count: 4, cpu: 0.52, memory: 3_900 }
+            Program { name: "Browser", pid: 412, count: 23, cpu: 0.041, memory: 2_640, net: 310_000.0 }
+            Program { name: "Video Call", pid: 733, count: 6, cpu: 0.028, memory: 618, net: 242_000.0 }
+            Program { name: "Music", pid: 388, count: 2, cpu: 0.006, memory: 301, net: 38_000.0 }
+            Program { name: "Mail", pid: 402, count: 3, cpu: 0.003, memory: 274 }
+            Program { name: "Photos", pid: 655, count: 2, cpu: 0.002, memory: 412 }
+            Program { name: "Notes", pid: 517, count: 1, cpu: 0.0, memory: 118 }
+        ]
+        system: [
+            Program { name: "kernel_task", pid: 0, count: 1, cpu: 0.021, memory: 0 }
+            Program { name: "WindowServer", pid: 171, count: 1, cpu: 0.034, memory: 540 }
+            Program { name: "mds_stores", pid: 310, count: 1, cpu: 0.017, memory: 96 }
+            Program { name: "photoanalysisd", pid: 622, count: 1, cpu: 0.009, memory: 143 }
+            Program { name: "coreaudiod", pid: 188, count: 1, cpu: 0.004, memory: 31 }
+        ]
+    }
+}
+
+/// A number between 0 and 1, the next of a fixed sequence.
+@overflow(wrap)
+priv fn Mac.draw(mut m: Mac) -> f64 {
+    m.seed = m.seed * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    (m.seed >> 40).to_f64() / 16_777_216.0
+}
+
+/// `value`, a little more or a little less.
+priv fn Mac.about(mut m: Mac, value: f64) -> f64 {
+    value * (0.82 + 0.36 * m.draw())
+}
+
+/// Ends a program, or one of its helpers. Its own process takes the others with it.
+pub fn Mac.end(mut m: Mac, pid: i32) {
+    for app in mut m.apps {
+        if app.pid == pid {
+            app.running = false
+        } else if pid > app.pid && pid < app.pid + app.count.to_i32() && app.running {
+            app.count -= 1
+        }
+    }
+    for program in mut m.system {
+        if program.pid == pid {
+            program.running = false
+        }
+    }
+}
+
+/// What it uses at this reading, shared among its processes: the first one has the most.
+priv fn Mac.line(mut m: Mac, program: Program, kind: manette.Kind) -> manette.Group {
+    let cpu = m.about(program.cpu)
+    let memory = (program.memory * MEGABYTE).to_f64()
+    let net = m.about(program.net)
+    let line = manette.Group {
+        key: if kind == .App { program.name.clone() } else { "pid:${program.pid}" }
+        name: program.name.clone()
+        kind
+        bundle: if kind == .App { .Some(program.name.clone()) } else { .None }
+        pid: .Some(program.pid)
+        procs: []
+        cpu
+        memory: memory.to_u64()
+        power: cpu * BUSY
+        net: if program.pid == 0 { .None } else { .Some(net) }
+    }
+    let shares = 0.0
+    for at in 0..program.count {
+        shares += 1.0 / (at + 1).to_f64()
+    }
+    for at in 0..program.count {
+        let share = 1.0 / (at + 1).to_f64() / shares
+        line.procs.push(manette.Proc {
+            pid: program.pid + at.to_i32()
+            ppid: if at == 0 { 1 } else { program.pid }
+            name: if at == 0 { program.name.clone() } else { "${program.name} Helper" }
+            cpu: cpu * share
+            memory: (memory * share).to_u64()
+            power: cpu * share * BUSY
+            net: if program.pid == 0 { .None } else { .Some(net * share) }
+            own: kind == .App || program.name.starts_with("m") || program.name.starts_with("p")
+        })
+    }
+    line
+}
+
+/// The next reading, as the app's own would give it.
+pub fn Mac.read(mut m: Mac, now: u64) -> manette.Shown {
+    m.readings += 1
+    let grouped = manette.Grouped.new()
+    let used = WIRED * MEGABYTE
+    let cpu = 0.0
+    let net = 0.0
+    let programs = m.apps.clone()
+    for program in programs {
+        if program.running {
+            let line = m.line(program, .App)
+            used += line.memory
+            cpu += line.cpu
+            net += line.net ?? 0.0
+            grouped.apps.push(line)
+        }
+    }
+    let services = m.system.clone()
+    for program in services {
+        if program.running {
+            let line = m.line(program, .System)
+            used += line.memory
+            cpu += line.cpu
+            grouped.system.push(line)
+        }
+    }
+    for at in 0..BEHIND.len() {
+        let share = m.about(0.0006)
+        let memory = (6 + at * 7 % 23) * MEGABYTE
+        used += memory
+        cpu += share
+        grouped.background.cpu += share
+        grouped.background.memory += memory
+        grouped.background.power += share * BUSY
+        grouped.background.procs.push(manette.Proc { pid: 200 + at.to_i32(), ppid: 1, name: BEHIND[at].clone(), cpu: share, memory, power: share * BUSY, net: .Some(0.0), own: true })
+    }
+    grouped.background.net = .Some(0.0)
+    let written = m.about(if m.apps[0].running { 61_000_000.0 } else { 300_000.0 })
+    let read = m.about(if m.apps[0].running { 18_000_000.0 } else { 120_000.0 })
+    let host = manette.Host {
+        cores: CORES
+        busy_cores: (cpu * CORES.to_f64()).to_u64()
+        cpu
+        memory_used: used
+        memory_total: MEMORY
+        power: .Some(RESTING + cpu * BUSY)
+        battery: .Some(manette.Battery { percent: 82, plugged: false, charging: false, minutes_left: .Some(if m.apps[0].running { 96 } else { 540 }) })
+        net_in: net * 0.8
+        net_out: net * 0.2
+        disk_read: read
+        disk_write: written
+        gpu: .Some(m.about(if m.apps[0].running { 0.44 } else { 0.05 }))
+        gpu_cores: .Some(10)
+        chip: "Apple M4"
+    }
+    manette.Shown { grouped, host, at: now }
+}
+
+test "ending the heavy app calms the Mac down" {
+    let mac = Mac.new()
+    let busy = mac.read(0)
+    assert busy.host.cpu > 0.4 && busy.host.cpu < 1.0 && busy.grouped.apps.len() == 7
+    assert busy.host.memory_used < MEMORY
+    mac.end(901)
+    let calm = mac.read(2)
+    assert calm.host.cpu < 0.25 && calm.grouped.apps.len() == 6
+    // One helper alone leaves its app running.
+    mac.end(413)
+    assert mac.read(4).grouped.apps.len() == 6
+}

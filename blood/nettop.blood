@@ -1,0 +1,288 @@
+/// Each process's network traffic, as macOS itself counts it and tells it through `nettop`.
+///
+/// The kernel keeps the bytes of every connection, and gives them whole to Apple's own tools only.
+/// What it leaves open to another app is wrong or short: its tables of sockets count each byte
+/// received twice from macOS 26, and its statistics channel tells an app without Apple's
+/// entitlement nothing of the connections made through URLSession.
+///
+/// `nettop` has the entitlement. One runs while the window is watched and says, every two seconds,
+/// what each process moved since it last said. What a process says to this Mac itself crosses no
+/// network and is left out, as the Mac's total leaves out the loopback interface.
+namespace manette
+
+/// Between two readings, in seconds. Activity Monitor's default is 5 s, Windows' Task Manager's 1 s.
+pub const INTERVAL_S: u32 = 2
+pub const INTERVAL_NS: u64 = 2_000_000_000
+
+/// What opens each of its samples, with the columns asked for: the time, the process (a column
+/// without a name), the bytes in and out.
+priv const HEADER: str = "time,,bytes_in,bytes_out,"
+priv const NEWLINE: u8 = 10
+
+/// After `nettop` would not start, or ended as soon as started: not tried again before.
+priv const TRIED_AGAIN_NS: u64 = 60_000_000_000
+
+/// The longest two samples are believed to be apart, in seconds: past it, the clock was set anew.
+priv const LONGEST: f64 = 600.0
+priv const DAY: f64 = 86_400.0
+
+/// A sample older than this many intervals says nothing of now: `nettop` is late (the rates are
+/// not known), then stuck (it is started again).
+priv const LATE: u64 = 3
+priv const STUCK: u64 = 15
+
+/// What `nettop` has said, sample after sample.
+pub struct Samples {
+    /// What is read of a line not yet whole.
+    line: Vec<u8> = []
+    /// How many samples have begun. The first is not of an interval: it gives what each connection
+    /// had moved since it opened.
+    begun: u32 = 0
+    /// When the sample being read was taken, and the one before it: seconds of the day.
+    at: Option<f64> = .None
+    before: Option<f64> = .None
+    /// The bytes each process moved in the sample being read.
+    moved: Map<i32, u64>
+}
+
+pub fn Samples.new() -> Samples {
+    Samples { moved: Map.new() }
+}
+
+pub fn Samples.take(mut s: Samples, said: [u8]) {
+    for byte in said {
+        if byte == NEWLINE {
+            let line = std.text.from_utf8_lossy(s.line)
+            s.line.clear()
+            s.read(line.trim())
+        } else {
+            s.line.push(byte)
+        }
+    }
+}
+
+priv fn Samples.read(mut s: Samples, line: str) {
+    if line == HEADER {
+        s.begun += 1
+        s.before = s.at
+        s.at = .None
+        s.moved.clear()
+    } else if s.begun > 0 {
+        let row = nettop_row(line) ?? return
+        if s.at is .None {
+            s.at = .Some(row.at)
+        }
+        s.moved.insert(row.pid, (s.moved.lookup(row.pid) ?? 0) + row.bytes)
+    }
+}
+
+/// The seconds the last sample is of; `.None` before the first one of an interval.
+///
+/// Between the two samples, by `nettop`'s own clock, which gives the time of the day: later than
+/// asked on a Mac kept busy. With the clock set anew in between (to another time zone), by what it
+/// was asked.
+pub fn Samples.seconds(s: Samples) -> Option<f64> {
+    if s.begun < 2 {
+        return .None
+    }
+    let asked = INTERVAL_S.to_f64()
+    let before = s.before ?? return .Some(asked)
+    let at = s.at ?? return .Some(asked)
+    // Across midnight, a day less.
+    let apart = if at < before { at - before + DAY } else { at - before }
+    .Some(if apart >= asked / 2.0 && apart <= LONGEST { apart } else { asked })
+}
+
+/// Bytes a second, in and out, of a process over the last sample. One not there moved nothing.
+pub fn Samples.rate(s: Samples, pid: i32) -> Option<f64> {
+    let seconds = s.seconds()?
+    .Some((s.moved.lookup(pid) ?? 0).to_f64() / seconds)
+}
+
+@derive(Copy, Eq)
+pub struct NettopRow {
+    at: f64
+    pid: i32
+    bytes: u64
+}
+
+/// A line of a sample: `15:22:28.003739,mDNSResponder.497,3483862,418442,`. A process's name is cut
+/// to 15 characters and may hold anything, a comma or a dot: the line is read from its end.
+pub fn nettop_row(line: str) -> Option<NettopRow> {
+    let whole = line.strip_suffix(",") ?? return .None
+    let outward = whole.rsplit_once(",") ?? return .None
+    let inward = outward.before.rsplit_once(",") ?? return .None
+    let timed = inward.before.split_once(",") ?? return .None
+    let process = timed.after.rsplit_once(".") ?? return .None
+    let pid = std.num.parse_i32(process.after) ?? return .None
+    let at: f64 = 0.0
+    for part in timed.before.split(":") {
+        at = at * 60.0 + (std.num.parse_f64(part) ?? return .None)
+    }
+    .Some(NettopRow { at, pid, bytes: byte_count(inward.after)? + byte_count(outward.after)? })
+}
+
+/// Nothing where a count is left out.
+priv fn byte_count(field: str) -> Option<u64> {
+    if field.is_empty() {
+        return .Some(0)
+    }
+    .Some(std.num.parse_u64(field) ?? return .None)
+}
+
+/// `nettop`, while it runs.
+pub struct NetReader {
+    /// Its process, and the end of its terminal it is read from: -1 while it does not run.
+    pid: i32 = 0
+    terminal: i32 = -1
+    started: u64 = 0
+    /// When its last sample began to be read.
+    heard: u64 = 0
+    samples: Samples
+    /// After a start that failed: when to try again.
+    wait_until: u64 = 0
+}
+
+pub fn NetReader.new() -> NetReader {
+    NetReader { samples: Samples.new() }
+}
+
+priv const SAID_ROOM: u64 = 16_384
+
+/// Reads what it has written. `false` once it has ended.
+priv fn NetReader.listen(mut r: NetReader) -> bool needs { Machine, std.sys.Clock } {
+    let said: Vec<u8> = Vec.filled(SAID_ROOM, 0)
+    let begun = r.samples.begun
+    let some = false
+    loop {
+        let count = Machine.nettop_read(r.terminal, mut said, SAID_ROOM, if some { 1 } else { 0 })
+        if count == 0 {
+            return false
+        }
+        if count < 0 {
+            break
+        }
+        r.samples.take(said[0..count.to_u64()])
+        some = true
+    }
+    if r.samples.begun != begun {
+        r.heard = std.sys.Clock.now()
+    }
+    true
+}
+
+/// Listens to `nettop`, started here if it does not run. Whether its last sample is of now: not
+/// until it has given the first of an interval, two seconds after its start, nor where it cannot
+/// run.
+pub fn NetReader.read(mut r: NetReader) -> bool needs { Machine, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if r.terminal < 0 {
+        if now < r.wait_until {
+            return false
+        }
+        let pid: i32 = 0
+        r.terminal = Machine.nettop_start(INTERVAL_S, mut pid)
+        if r.terminal < 0 {
+            r.wait_until = now + TRIED_AGAIN_NS
+            return false
+        }
+        r.pid = pid
+        r.started = now
+        r.heard = now
+        r.samples = Samples.new()
+    }
+    let alive = r.listen()
+    let silent = std.sys.Clock.now().saturating_sub(r.heard)
+    if !alive || silent > STUCK * INTERVAL_NS {
+        // Ended (someone ended it) or stuck: started again at the next reading, unless it never ran.
+        let lasted = now.saturating_sub(r.started)
+        r.stop()
+        r.wait_until = if lasted < TRIED_AGAIN_NS { now + TRIED_AGAIN_NS } else { 0 }
+        return false
+    }
+    silent <= LATE * INTERVAL_NS && r.samples.begun >= 2
+}
+
+/// Ends `nettop`: nothing runs while nobody watches. The next reading starts it again.
+pub fn NetReader.stop(mut r: NetReader) needs { Machine } {
+    if r.terminal >= 0 {
+        Machine.nettop_stop(r.terminal, r.pid)
+    }
+    r.terminal = -1
+    r.pid = 0
+    r.wait_until = 0
+}
+
+priv fn nettop_said(lines: Vec<str>) -> Samples {
+    let samples = Samples.new()
+    for line in lines {
+        samples.take(std.bytes.of_str("${line}\r\n"))
+    }
+    samples
+}
+
+test "reads a line of nettop" {
+    assert nettop_row("15:22:28.003739,mDNSResponder.497,3483862,418442,") == .Some(NettopRow { at: 55348.003739, pid: 497, bytes: 3_902_304 })
+    // A name cut short, with a dot, with a comma; a version for a name.
+    assert nettop_row("00:00:01.5,Paseo Helper (P.1482,10,5,") == .Some(NettopRow { at: 1.5, pid: 1482, bytes: 15 })
+    assert nettop_row("00:00:01.5,2.1.346.52129,1,2,") == .Some(NettopRow { at: 1.5, pid: 52129, bytes: 3 })
+    assert nettop_row("00:00:01.5,a,b.c.77,7,,") == .Some(NettopRow { at: 1.5, pid: 77, bytes: 7 })
+    assert nettop_row(HEADER) is .None
+    // A line cut before its end; a process without its number.
+    assert nettop_row("00:00:01.5,curl.12,1,2") is .None
+    assert nettop_row("00:00:01.5,curl,1,2,") is .None
+}
+
+test "the first sample is not of an interval" {
+    let samples = nettop_said([HEADER, "10:00:00.000001,zen.1032,467538592,611786,"])
+    // What zen moved since its connections opened.
+    assert samples.rate(1032) is .None
+    samples.take(std.bytes.of_str("time,,bytes_in,bytes_out,\r\n10:00:02.000001,zen.1032,775037,884,\r\n10:00:02.000002,curl.9,25,0,\r\n"))
+    assert near(samples.rate(1032) ?? 0.0, 387_960.5)
+    assert near(samples.rate(9) ?? 0.0, 12.5)
+    assert samples.rate(77) == .Some(0.0)
+}
+
+test "a rate is over the time between two samples" {
+    // The second came late: its bytes are those of 2.5 seconds.
+    let late = nettop_said([HEADER, "10:00:00.0,a.1,9,9,", HEADER, "10:00:02.5,a.1,1000,0,"])
+    assert near(late.rate(1) ?? 0.0, 400.0)
+    // Across midnight; and with a clock set anew in between, by what was asked.
+    let midnight = nettop_said([HEADER, "23:59:59.0,a.1,9,9,", HEADER, "00:00:01.0,a.1,1000,0,"])
+    assert near(midnight.rate(1) ?? 0.0, 500.0)
+    let set_anew = nettop_said([HEADER, "10:00:00.0,a.1,9,9,", HEADER, "11:00:02.0,a.1,1000,0,"])
+    assert near(set_anew.rate(1) ?? 0.0, 500.0)
+}
+
+test "a sample may come in pieces or empty" {
+    let samples = nettop_said([HEADER, "10:00:00.0,a.1,9,9,", HEADER])
+    assert samples.rate(1) == .Some(0.0)
+    // A line is not read before its end.
+    samples.take(std.bytes.of_str("10:00:02.0,a.1,10"))
+    assert samples.rate(1) == .Some(0.0)
+    samples.take(std.bytes.of_str("00,0,\r\n"))
+    assert near(samples.rate(1) ?? 0.0, 500.0)
+    // What is not a sample's (another header, a warning) is nobody's bytes.
+    let other = nettop_said(["nettop: something", "time,,in,out,", "10:00:02.0,a.1,1000,0,"])
+    assert other.rate(1) is .None && other.moved.len() == 0
+}
+
+test "listens to nettop, and ends it" {
+    provide { Machine, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let reader = NetReader.new()
+        // No sample of an interval yet.
+        assert !reader.read()
+        let pid = reader.pid
+        assert pid > 1
+        let started = std.sys.Clock.now()
+        while !reader.read() {
+            std.sys.Clock.sleep(std.time.millis(100))
+            assert seconds_since(started) < 8.0
+        }
+        // The first sample is not given for one of an interval.
+        assert seconds_since(started) > 1.2
+        reader.stop()
+        // Ended, and waited for: nothing answers to its number.
+        assert shell_says("kill -0 ${pid} 2>/dev/null && echo there || echo gone") == .Some("gone")
+    }
+}

@@ -1,0 +1,225 @@
+/// A page for each process of macOS the app explains: its first lines are the app's own
+/// (`manette.explain`), what follows answers the questions people type with its name.
+namespace pages
+
+pub struct Guide {
+    name: str
+    /// The illustration, in static/scenes.js.
+    scene: str
+    /// Why it takes the processor.
+    busy: str
+    /// What to do about it, one thing a line.
+    todo: Vec<str>
+    /// What happens to who wants to end it.
+    end: str
+}
+
+pub fn guides() -> Vec<Guide> {
+    [
+        Guide {
+            name: "kernel_task"
+            scene: "chip"
+            busy: "kernel_task is the heart of macOS: it shares out the processor, the memory and the devices between everything that runs. When your Mac gets hot, it takes a large share of the processor for itself and does nothing with it, so that the apps heating the chip get less of it. A high figure is the cure, not the illness: look for the app that heats your Mac."
+            todo: [
+                "Find the app at the top of the list, and quit it if you don't need it."
+                "Let the Mac breathe: a hard table rather than a bed or a sofa, and nothing over its vents."
+                "Take it out of the sun, and unplug the dock, the display or the charger for a while if it is still hot."
+            ]
+            end: "You can't, and nothing should: without it, there is no macOS. It goes down on its own once the Mac has cooled."
+        }
+        Guide {
+            name: "WindowServer"
+            scene: "windows"
+            busy: "WindowServer puts together the picture you see: every window, every shadow, every animation, on every display, up to 120 times a second. It works more when more moves: a video, a game, a page that animates without end, a second or a third display."
+            todo: [
+                "Close the windows and the tabs you no longer need, the ones that play or move first."
+                "Turn on Reduce transparency, in System Settings, Accessibility, Display."
+                "If it stays high with nothing moving on the screen, look for an app that redraws without end: quit them one at a time and watch the figure."
+            ]
+            end: "Not from Manette. If it stopped, macOS would close your session and every app with it, without saving."
+        }
+        Guide {
+            name: "mds_stores"
+            scene: "lens"
+            busy: "mds_stores keeps the index of Spotlight, the one that finds a file as you type its name. It works hard after an update of macOS, when a disk is plugged in, or when thousands of files arrive at once, and calms down when the index is up to date, often within a few hours."
+            todo: [
+                "Leave the Mac on and plugged in for a few hours: the index gets finished faster."
+                "Keep folders that change all the time out of the index, in System Settings, Spotlight, Search Privacy."
+                "If it never calms down, add your disk to that same list, then take it out: Spotlight starts a new index."
+            ]
+            end: "You don't need to. macOS starts it again, and it picks up where it was."
+        }
+        Guide {
+            name: "mds"
+            scene: "lens"
+            busy: "mds is the conductor of Spotlight: it watches your disks, notes which files change, and hands the work to mds_stores and to the mdworker processes. It is busy when many files change at once: an update, a big copy, a project being built."
+            todo: [
+                "Wait for the copy, the update or the build to be over."
+                "Unplug the external disk that came just before it got busy: it may be reading it whole."
+                "Keep folders that change all the time out of the index, in System Settings, Spotlight, Search Privacy."
+            ]
+            end: "You don't need to. macOS starts it again at once, because the search of your Mac depends on it."
+        }
+        Guide {
+            name: "mdworker_shared"
+            scene: "lens"
+            busy: "Each mdworker_shared opens a few new or changed files, reads what is in them, gives it to Spotlight's index and leaves. Seeing ten of them is normal: macOS starts as many as there are files to read."
+            todo: [
+                "Wait: they leave when the files are read."
+                "If they come back without end, look at which app keeps writing files, and keep its folder out of the index in System Settings, Spotlight, Search Privacy."
+            ]
+            end: "You don't need to. The next file to read brings back another one."
+        }
+        Guide {
+            name: "backupd"
+            scene: "disk"
+            busy: "backupd copies what has changed on your Mac to your Time Machine disk, usually every hour. The first backup takes hours, sometimes a night; the next ones a few minutes. It holds itself back while you use your Mac."
+            todo: [
+                "Let the first backup finish, plugged in, overnight if you can."
+                "To have the processor back now, open the menu of Time Machine in the menu bar and skip this backup."
+                "Leave out what you don't need to keep, such as virtual machines, in System Settings, General, Time Machine, Options."
+            ]
+            end: "Skip the backup from the menu of Time Machine instead: it stops cleanly, and starts again later."
+        }
+        Guide {
+            name: "photoanalysisd"
+            scene: "faces"
+            busy: "photoanalysisd goes through your photo library to recognise faces, places and things, so that you can look for \"beach\" or for a friend. All of it happens on your Mac. It waits until you are away and the Mac is plugged in; a large library keeps it busy for several nights."
+            todo: [
+                "Leave the Mac plugged in, awake and unused for a night or two."
+                "Quit Photos when you are done with it."
+            ]
+            end: "You can, and it comes back later to finish. Letting it finish is what makes it go away."
+        }
+        Guide {
+            name: "mediaanalysisd"
+            scene: "faces"
+            busy: "mediaanalysisd reads your photos and videos for the text in them (Live Text) and for what search needs. It is busy for a while after you import many of them, or after an update of macOS that knows how to recognise more."
+            todo: [
+                "Leave the Mac plugged in and unused for a night after a large import."
+                "Import a large library in several goes if you need the Mac meanwhile."
+            ]
+            end: "You can, and it comes back later to finish."
+        }
+        Guide {
+            name: "bird"
+            scene: "cloud"
+            busy: "bird keeps iCloud Drive the same on your Mac and on your other devices. It is busy while files go up or come down, and can get stuck on a file that is too large or that changes all the time."
+            todo: [
+                "Look at how far it is: the Finder shows a small circle beside iCloud Drive while files move."
+                "Check that iCloud has room left, in System Settings, under your name."
+                "Take folders that change all the time, such as code being built, out of Desktop and Documents if iCloud keeps those two."
+            ]
+            end: "You can: macOS starts it again, which is often enough to free a file that is stuck."
+        }
+        Guide {
+            name: "cloudd"
+            scene: "cloud"
+            busy: "cloudd carries the data of your apps to and from iCloud: notes, reminders, photos, messages. A new Mac, a new photo library or a long time offline gives it a lot to catch up with."
+            todo: [
+                "Let it catch up, on a good Wi-Fi network and plugged in."
+                "Turn off iCloud for the apps that don't need it, in System Settings, under your name, iCloud."
+            ]
+            end: "You can: macOS starts it again, and it carries on."
+        }
+        Guide {
+            name: "fileproviderd"
+            scene: "cloud"
+            busy: "fileproviderd stands between the Finder and the services that keep your files online: iCloud Drive, Dropbox, Google Drive, OneDrive. It is busy when one of them brings down or checks many files."
+            todo: [
+                "Find which one is at work, from its icon in the menu bar, and pause it there."
+                "Remove the services you no longer use: each one adds its share."
+                "Update the app of the service: this is where its bugs get fixed."
+            ]
+            end: "You can: macOS starts it again. Pausing the service that keeps it busy does more."
+        }
+        Guide {
+            name: "softwareupdated"
+            scene: "update"
+            busy: "softwareupdated looks for updates of macOS, downloads them and gets them ready, which means unpacking several gigabytes. It is busy for some minutes before the message that tells you to restart."
+            todo: [
+                "Open System Settings, General, Software Update: it tells you what is on its way."
+                "Install the update, and it is over."
+                "If it takes your whole connection at a bad time, turn off automatic downloads on that same page."
+            ]
+            end: "Not from Manette. Let it finish: an update unpacked halfway starts over."
+        }
+        Guide {
+            name: "coreaudiod"
+            scene: "speaker"
+            busy: "coreaudiod plays and records everything you hear and say on your Mac. It works a little more during a call, with a sound app, or with an audio interface plugged in; with nothing playing, it should be close to zero."
+            todo: [
+                "Quit the apps that use the sound or the microphone one at a time: one of them is keeping it awake."
+                "Unplug the headset or the audio interface, then plug it in again."
+                "Update or remove the add-ons that change the sound of the whole Mac."
+            ]
+            end: "Not from Manette: it belongs to macOS. If the sound crackles or has gone, restarting the Mac brings it back."
+        }
+        Guide {
+            name: "launchd"
+            scene: "root"
+            busy: "launchd is the first process your Mac starts, number 1, and the parent of all the others: it starts each one when it is needed, and again when it stops. It takes the processor when something behind it crashes and has to be started over and over."
+            todo: [
+                "Look for a process that comes and goes in the list: it is the one that crashes."
+                "Think of what you installed last, and remove what it starts in System Settings, General, Login Items."
+            ]
+            end: "You can't. Without launchd, nothing else runs."
+        }
+        Guide {
+            name: "syspolicyd"
+            scene: "shield"
+            busy: "syspolicyd is the guard at the door: before an app opens for the first time, it checks who signed it and whether Apple knows of a danger. It is busy for a moment when you open or update an app, longer for a very large one."
+            todo: [
+                "Give it a minute after you have installed something large."
+                "If it stays busy, restart the Mac, then open the last app you installed on its own to see whether it is the one."
+            ]
+            end: "Not from Manette, and that is a good thing: it is part of what keeps your Mac safe."
+        }
+        Guide {
+            name: "XprotectService"
+            scene: "shield"
+            busy: "XprotectService belongs to XProtect, the antivirus that comes with macOS. It reads files and apps for known malware when they arrive, when they change, and now and then in the background."
+            todo: [
+                "Wait: a check lasts seconds, a few minutes for a very large file."
+                "If you have added another antivirus, ask yourself whether you need both: each reads every file."
+            ]
+            end: "Not from Manette. It is a protection, and it leaves when it has finished."
+        }
+        Guide {
+            name: "corespotlightd"
+            scene: "lens"
+            busy: "corespotlightd indexes what your apps share with Spotlight: messages, mail, notes, events. It is busy when an app hands it a lot at once: a mailbox that has just been added, years of messages coming down from iCloud."
+            todo: [
+                "Give it a few hours after you add a mailbox or sign in to iCloud on a new Mac."
+                "If it never calms down, quit Mail, Messages and Notes one at a time: the one that keeps it busy is the one after which it goes quiet."
+            ]
+            end: "You can: macOS starts it again, and it carries on."
+        }
+        Guide {
+            name: "logd"
+            scene: "log"
+            busy: "logd writes down what macOS and your apps have to say about what they do, for whoever has to understand a fault later. It is busy when an app has too much to say, often because it fails at the same thing over and over."
+            todo: [
+                "Open Console, in Applications, Utilities: the name that comes back without end is the app at fault."
+                "Quit that app, update it, or write to who makes it."
+            ]
+            end: "Not from Manette. Quit the app that talks too much, and logd goes quiet."
+        }
+    ]
+}
+
+test "every page has the app's own words to begin with" {
+    let all = guides()
+    assert all.len() == 18
+    for guide in all {
+        assert manette.explain(guide.name) is .Some(_)
+        assert guide.todo.len() >= 2 && !guide.busy.contains("  ")
+    }
+}
+
+test "a page never says that what the app cannot end can be ended" {
+    for guide in guides() {
+        let refuses = guide.end.starts_with("You can't") || guide.end.starts_with("Not from Manette")
+        assert refuses || !known_of(guide)?.verdict.contains("can't be ended")
+    }
+}

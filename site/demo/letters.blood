@@ -1,0 +1,134 @@
+/// The widths of the page's letters. In the app, macOS measures the text; in a page, the browser
+/// does, once, and hands them over: each style of the app in its own size.
+namespace demo
+
+/// The printable ASCII characters, then the others the app writes.
+priv const FIRST: u8 = 32
+priv const ASCII: u64 = 95
+priv const OTHERS: [u32; 5] = [0x2014, 0x2026, 0x00B7, 0x2019, 0x2318]
+/// A style in what the page hands over: its face, its size, its letters.
+priv const STYLE: u64 = 2 + 95 + 5
+
+/// A line of the system's font, for a size of 1.
+priv const LINE: f32 = 1.2
+priv const BASE: f32 = 0.952
+priv const CAPITAL: f32 = 0.705
+
+pub struct Letters {
+    styles: Vec<f32>
+}
+
+pub fn Letters.new(styles: [f32]) -> Letters {
+    Letters { styles: styles.to_vec() }
+}
+
+priv fn size_of(font: ui.Font) -> f32 {
+    if font.size_pt > 0.0 { font.size_pt } else { 13.0 * font.scale }
+}
+
+/// Where a style's letters start, and by how much to scale them.
+priv fn Letters.style(l: Letters, font: ui.Font) -> (u64, f32) {
+    let size = size_of(font)
+    let at: u64 = 0
+    while at + STYLE <= l.styles.len() {
+        if l.styles[at] == font.face.to_f32() && l.styles[at + 1] == size {
+            return (at + 2, 1.0)
+        }
+        at += STYLE
+    }
+    // A style the page has not measured: the first one, at this size.
+    (2, if l.styles.len() >= STYLE { size / l.styles[1] } else { 0.0 })
+}
+
+/// How wide the character that starts at `at` is, and how many bytes it takes.
+priv fn Letters.letter(l: Letters, style: u64, bytes: [u8], at: u64) -> (f32, u64) {
+    let first = bytes[at]
+    if first < 128 {
+        let place = if first >= FIRST && first.to_u64() < FIRST.to_u64() + ASCII { (first - FIRST).to_u64() } else { 0 }
+        return (l.styles[style + place], 1)
+    }
+    let length: u64 = if first >= 240 { 4 } else if first >= 224 { 3 } else { 2 }
+    let end = std.num.min(at + length, bytes.len())
+    let code = first.to_u32() & (0x7F >> length.to_u32())
+    for next in at + 1..end {
+        code = (code << 6) | (bytes[next].to_u32() & 0x3F)
+    }
+    for other in 0..OTHERS.len() {
+        if code == OTHERS[other] {
+            return (l.styles[style + ASCII + other], end - at)
+        }
+    }
+    // Any other one, as wide as an "n".
+    (l.styles[style + ('n' - FIRST).to_u64()], end - at)
+}
+
+priv fn Letters.wide(l: Letters, font: ui.Font, bytes: [u8]) -> f32 {
+    let (style, scale) = l.style(font)
+    if scale == 0.0 {
+        return 0.0
+    }
+    let wide = 0.0
+    let at: u64 = 0
+    while at < bytes.len() {
+        let (letter, length) = l.letter(style, bytes, at)
+        wide += letter
+        at += length
+    }
+    wide * scale
+}
+
+priv fn block(font: ui.Font, wide: f32, lines: u64) -> ui.engine.GlyphMetrics {
+    let size = size_of(font)
+    ui.engine.GlyphMetrics { w: wide, h: LINE * size * lines.to_f32(), base: BASE * size, cap: CAPITAL * size }
+}
+
+impl ui.engine.TextSystem for Letters {
+    fn line(l: Letters, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        block(font, l.wide(font, bytes[at.to_u64()..(at + len).to_u64()]), 1)
+    }
+    /// Words go to the next line whole, as the page draws them.
+    fn wrap(l: Letters, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
+        let text = bytes[at.to_u64()..(at + len).to_u64()]
+        let lines: u64 = 1
+        let widest = 0.0
+        let line: u64 = 0
+        let word: u64 = 0
+        for end in 0..text.len() + 1 {
+            if end < text.len() && text[end] != ' ' {
+                continue
+            }
+            if word > line && l.wide(font, text[line..end]) > width {
+                widest = std.num.max(widest, l.wide(font, text[line..word - 1]))
+                lines += 1
+                line = word
+            }
+            word = end + 1
+        }
+        block(font, std.num.max(widest, l.wide(font, text[line..text.len()])), lines)
+    }
+    fn empty(_l: Letters, font: ui.Font) -> ui.engine.GlyphMetrics {
+        block(font, 0.0, 1)
+    }
+}
+
+test "lines are as wide as their letters, and break between words" {
+    // Regular 13, every character 5 wide; then semibold 24, where they are 10.
+    let styles: Vec<f32> = []
+    for at in 0..2 * STYLE {
+        styles.push(if at < STYLE { 5.0 } else { 10.0 })
+    }
+    styles[0] = 0.0
+    styles[1] = 13.0
+    styles[STYLE] = 2.0
+    styles[STYLE + 1] = 24.0
+    let letters = Letters.new(styles)
+    let body = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let text: Vec<u8> = std.bytes.of_str("ends it — now")
+    let count = text.len().to_u32()
+    assert letters.line(body, text, 0, count).w == 65.0
+    assert letters.line(ui.Font.sized(24.0, ui.FACE_SEMIBOLD), text, 0, 4).w == 40.0
+    // Another size of a style nobody measured goes by the first one.
+    assert letters.line(ui.Font.sized(26.0, ui.FACE_REGULAR), text, 0, 4).w == 40.0
+    let broken = letters.wrap(body, text, 0, count, 40.0)
+    assert broken.w == 35.0 && broken.h == 2.0 * LINE * 13.0
+}

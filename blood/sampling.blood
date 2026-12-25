@@ -1,0 +1,106 @@
+/// The thread that reads: a reading takes over ten milliseconds, a frame lost to the window if it
+/// were on the thread that draws. It keeps the time too: the window sleeps until there is a reading
+/// to show, and draws once for each.
+namespace manette
+
+/// The first reading shown comes this soon after launch, or after a pause: the processor's shares
+/// need two.
+priv const FIRST_READING_NS: u64 = 600_000_000
+
+/// What the window asks of that thread.
+@derive(Copy, Eq)
+pub enum Order {
+    /// The window can be seen: a reading now, which only starts the shares and rates, one soon
+    /// after, the first to show, then one every two seconds.
+    Watch
+    /// Nobody can see it any more: nothing is read, and what runs between two readings is ended.
+    Pause
+}
+
+/// A reading to show.
+pub struct Shown {
+    grouped: Grouped
+    host: Host
+    /// The monotonic clock when it was taken, in nanoseconds.
+    at: u64
+}
+
+/// Reads while asked to, until the orders are closed. Whoever waits for `readings` is woken by a
+/// byte on the descriptor of `manette_watch`.
+pub fn sampling(orders: std.sync.Channel<Order>, readings: std.sync.Channel<Shown>) needs { Kernel, Machine, Dock, std.sys.Clock, std.sys.Process } {
+    let sampler = Sampler.new()
+    let dock = Apps.new()
+    // Whether the shares and rates are started, and when the next reading is due: never, in a pause.
+    let started = false
+    let due: Option<u64> = .None
+    loop {
+        let order: Option<Order> = .None
+        if due is .Some(at) {
+            match orders.recv_timeout(at.saturating_sub(std.sys.Clock.now())) {
+                .Ok(said) => order = .Some(said)
+                .Err(.Timeout) => {}
+                .Err(.Closed) => break
+            }
+        } else {
+            match try orders.recv() {
+                .Ok(said) => order = .Some(said)
+                .Err(_) => break
+            }
+        }
+        if order == .Some(.Pause) {
+            sampler.pause()
+            // What ran meanwhile, no reading tells.
+            dock = Apps.new()
+            started = false
+            due = .None
+            continue
+        }
+        let from = std.sys.Clock.now()
+        let snapshot = sampler.read()
+        if started {
+            let regular = dock.regular(snapshot.procs)
+            let _kept = readings.try_send(Shown { grouped: group(snapshot.procs, regular), host: snapshot.host, at: std.sys.Clock.now() })
+            Dock.wake()
+        }
+        due = .Some(from + if started { INTERVAL_NS } else { FIRST_READING_NS })
+        started = true
+    }
+    sampler.pause()
+}
+
+/// The next reading, waited for at most five seconds.
+priv fn next(readings: std.sync.Channel<Shown>) -> Option<Shown> {
+    match move readings.recv_timeout(5_000_000_000) {
+        .Ok(reading) => .Some(move reading)
+        .Err(_) => .None
+    }
+}
+
+test "reads on its own thread, and starts over after a pause" {
+    provide { Kernel, Machine, Dock, std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let orders = std.sync.Channel.unbounded<Order>()
+        let readings = std.sync.Channel.unbounded<Shown>()
+        let shown: Vec<u64> = []
+        scope {
+            let reader = fork { sampling(orders, readings) }
+            // The first reading to show; a pause; then the first one again.
+            for _reading in 0..2 {
+                let _seen = orders.try_send(.Watch)
+                if next(readings) is .Some(reading) {
+                    assert reading.host.cores > 0 && reading.grouped.apps.len() > 0
+                    shown.push(reading.at)
+                }
+                let _covered = orders.try_send(.Pause)
+            }
+            orders.close()
+            reader.join_ok()
+        }
+        // Neither came before its shares had time to start, nor a whole interval late.
+        assert shown.len() == 2
+        let apart = shown[1] - shown[0]
+        assert apart > FIRST_READING_NS && apart < INTERVAL_NS
+        assert readings.try_recv() is .Err(_)
+        orders.release()
+        readings.release()
+    }
+}

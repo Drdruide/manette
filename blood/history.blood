@@ -1,0 +1,43 @@
+/// The last minute of the Mac's load, for the graphs of the Performance tab.
+namespace manette
+
+/// Readings a graph holds: a minute, at one every two seconds.
+pub const HISTORY: u64 = 30
+
+pub struct History {
+    /// Shares, 0 to 1.
+    cpu: Vec<f32> = []
+    memory: Vec<f32> = []
+    gpu: Vec<f32> = []
+    /// Watts.
+    power: Vec<f32> = []
+    /// Bytes a second.
+    disk: Vec<f32> = []
+    net: Vec<f32> = []
+}
+
+pub fn History.push(mut h: History, host: Host) {
+    keep(mut h.cpu, host.cpu)
+    keep(mut h.memory, host.memory_share())
+    keep(mut h.gpu, host.gpu ?? 0.0)
+    keep(mut h.power, host.watts())
+    keep(mut h.disk, host.disk_read + host.disk_write)
+    keep(mut h.net, host.net())
+}
+
+priv fn keep(mut series: Vec<f32>, value: f64) {
+    if series.len() >= HISTORY {
+        let _oldest = series.try_remove(0)
+    }
+    series.push(value.to_f32())
+}
+
+test "a graph holds the last minute" {
+    let history = History {}
+    for at in 0..HISTORY + 5 {
+        history.push(Host { cpu: at.to_f64() / 100.0, memory_used: 3, memory_total: 4 })
+    }
+    assert history.cpu.len() == HISTORY && history.net.len() == HISTORY
+    assert history.cpu[0] == 0.05 && history.cpu[HISTORY - 1] == 0.34
+    assert history.memory[0] == 0.75
+}

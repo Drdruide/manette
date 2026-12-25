@@ -1,0 +1,214 @@
+/// What Manette reads, printed instead of shown: to compare its figures with another program's.
+namespace manette
+
+/// Waits for an instant, in microseconds since 1970.
+priv fn wait_for(instant: u64) needs { std.sys.Clock } {
+    let now = wall_micros()
+    if instant > now {
+        std.sys.Clock.sleep(std.time.Duration { ns: ((instant - now) * 1000).to_i64() })
+    }
+}
+
+/// `--apps CORES INSTANT...`: a reading at each of these instants, then the lines of the Apps tab
+/// as the last one gives them (`G` lines), to compare with another program's.
+pub fn apps(args: Vec<str>) needs { Kernel, Dock, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let width = std.num.parse_u64(args[1]) ?? 1
+    let reader = Reader.new()
+    let dock = Apps.new()
+    let grouped = Grouped.new()
+    for at in 2..args.len() {
+        wait_for(std.num.parse_u64(args[at]) ?? 0)
+        let procs = reader.read(width)
+        grouped = group(procs, dock.regular(procs))
+    }
+    let out = ""
+    for line in grouped.apps {
+        push_group(mut out, line)
+    }
+    for line in grouped.system {
+        push_group(mut out, line)
+    }
+    push_group(mut out, grouped.background)
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn push_group(mut out: str, line: Group) {
+    out.push(match line.kind {
+        .App => "G\tapp\t"
+        .System => "G\tsystem\t"
+        .Background => "G\tbackground\t"
+    })
+    out.push(line.key)
+    out.push("\t")
+    out.push(line.name)
+    out.push("\t")
+    out.push_i64((line.pid ?? 0).to_i64())
+    out.push("\t")
+    std.text.push_f64(mut out, line.cpu, 9)
+    out.push("\t")
+    out.push_u64(line.memory)
+    out.push("\t")
+    std.text.push_f64(mut out, line.power, 6)
+    out.push("\t")
+    out.push_u64(line.running())
+    out.push("\t")
+    out.push_u64(line.helpers())
+    out.push(if line.endable() { "\t1\t" } else { "\t0\t" })
+    for at in 0..line.procs.len() {
+        if at > 0 {
+            out.push(",")
+        }
+        out.push_i64(line.procs[at].pid.to_i64())
+    }
+    out.push("\n")
+}
+
+priv fn wall_micros() -> u64 needs { std.sys.Clock } {
+    positive(std.sys.Clock.wall().ns / 1000)
+}
+
+/// `--raw CORES INSTANT...`: a reading at each of these instants (microseconds since 1970), with
+/// every process's counters as read (`R` lines) and what the reading makes of them (`C` lines), to
+/// compare with another reader's.
+pub fn raw(args: Vec<str>) needs { Kernel, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let cores = std.num.parse_u64(args[1]) ?? 1
+    let reader = Reader.new()
+    for at in 2..args.len() {
+        wait_for(std.num.parse_u64(args[at]) ?? 0)
+        let before = wall_micros()
+        let procs = reader.read(cores)
+        let after = wall_micros()
+        let out = "reading\t"
+        out.push_u64(before)
+        out.push("\t")
+        out.push_u64(after)
+        out.push("\t")
+        out.push_u64(procs.len())
+        out.push("\n")
+        for proc in procs {
+            if reader.before.lookup(proc.pid) is .Some(was) {
+                out.push("R\t")
+                out.push_i64(proc.pid.to_i64())
+                out.push("\t")
+                out.push_u64(was.started)
+                out.push(if was.exact { "\t1\t" } else { "\t0\t" })
+                out.push_u64(was.used.cpu_ns)
+                out.push("\t")
+                out.push_u64(was.used.energy_nj)
+                out.push("\t")
+                out.push_u64(was.used.disk)
+                out.push("\t")
+                out.push_u64(was.memory)
+                out.push("\n")
+            }
+            out.push("C\t")
+            out.push_i64(proc.pid.to_i64())
+            out.push("\t")
+            out.push_i64(proc.ppid.to_i64())
+            out.push("\t")
+            std.text.push_f64(mut out, proc.cpu, 9)
+            out.push("\t")
+            std.text.push_f64(mut out, proc.power, 6)
+            out.push("\t")
+            std.text.push_f64(mut out, proc.disk, 3)
+            out.push(if proc.own { "\t1\t" } else { "\t0\t" })
+            out.push_i64((proc.responsible ?? 0).to_i64())
+            out.push("\t")
+            out.push(proc.path)
+            out.push("\t")
+            out.push(proc.name)
+            out.push("\n")
+        }
+        std.sys.Stdio.write_out(out)?
+    }
+}
+
+/// `--host INSTANT...`: the Mac's totals at each of these instants (`H` lines): the counters as
+/// read, then what the reading makes of them.
+pub fn totals(args: Vec<str>) needs { Kernel, Machine, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let reader = MachineReader.new()
+    for at in 1..args.len() {
+        wait_for(std.num.parse_u64(args[at]) ?? 0)
+        let before = wall_micros()
+        let host = reader.read()
+        let after = wall_micros()
+        let ticks = ""
+        for tick in reader.ticks {
+            ticks.push(if ticks.is_empty() { "${tick}" } else { ",${tick}" })
+        }
+        let interfaces = ""
+        for link in reader.interfaces {
+            let said = "${link.index}:${link.bytes_in}:${link.bytes_out}"
+            interfaces.push(if interfaces.is_empty() { said } else { ",${said}" })
+        }
+        let disk = reader.disk ?? (0, 0)
+        let battery = ""
+        if host.battery is .Some(b) {
+            battery = "${b.percent}:${if b.plugged { "1" } else { "0" }}:${if b.charging { "1" } else { "0" }}:${b.minutes_left ?? 0}"
+        }
+        let out = "H\t${before}\t${after}\t${ticks}\t${interfaces}\t${disk.0}\t${disk.1}\t${host.memory_used}\t${host.memory_total}\t${host.cores}\t"
+        std.text.push_f64(mut out, host.cpu, 9)
+        out.push("\t${host.busy_cores}\t")
+        std.text.push_f64(mut out, host.power ?? 0.0, 4)
+        out.push("\t${battery}\t")
+        for rate in [host.net_in, host.net_out, host.disk_read, host.disk_write, host.gpu ?? -1.0] {
+            std.text.push_f64(mut out, rate, 3)
+            out.push("\t")
+        }
+        out.push("${host.gpu_cores ?? 0}\t${host.chip}\n")
+        std.sys.Stdio.write_out(out)?
+    }
+}
+
+/// `--net SECONDS`: the bytes each process moved over that time, as the samples of `nettop` give
+/// them, each counted once (`N` lines).
+pub fn traffic(args: Vec<str>) needs { Machine, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + (std.num.parse_u64(args[1]) ?? 10) * 1_000_000_000
+    let reader = NetReader.new()
+    let moved: Map<i32, u64> = Map.new()
+    let counted: u32 = 1
+    while std.sys.Clock.now() < until {
+        if reader.read() && reader.samples.begun > counted {
+            if counted == 1 {
+                std.sys.Stdio.write_out("listening\n")?
+            }
+            counted = reader.samples.begun
+            for pid in reader.samples.moved.keys() {
+                moved.insert(pid, (moved.lookup(pid) ?? 0) + (reader.samples.moved.lookup(pid) ?? 0))
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    reader.stop()
+    for pid in moved.keys() {
+        std.sys.Stdio.write_out("N\t${pid}\t${moved.lookup(pid) ?? 0}\n")?
+    }
+}
+
+/// `--bench READINGS`: what a reading costs the thread it is on, part by part, two seconds apart as
+/// the window takes them.
+pub fn bench(args: Vec<str>) needs { Kernel, Machine, Dock, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let sampler = Sampler.new()
+    let dock = Apps.new()
+    let _first = sampler.read()
+    for _reading in 0..std.num.parse_u64(args[1]) ?? 5 {
+        std.sys.Clock.sleep(std.time.nanos(INTERVAL_NS))
+        let from = std.sys.Clock.now()
+        let host = sampler.machine.read()
+        let machine = std.sys.Clock.now()
+        let procs = sampler.procs.read(host.cores)
+        let processes = std.sys.Clock.now()
+        let _known = sampler.net.read()
+        let network = std.sys.Clock.now()
+        let regular = dock.regular(procs)
+        let apps = std.sys.Clock.now()
+        let grouped = group(procs, regular)
+        let done = std.sys.Clock.now()
+        std.sys.Stdio.write_out("${procs.len()} processes, ${grouped.apps.len()} apps: ${micros(from, done)} us, the Mac ${micros(from, machine)}, processes ${micros(machine, processes)}, network ${micros(processes, network)}, apps ${micros(network, apps)}, lines ${micros(apps, done)}\n")?
+    }
+    sampler.pause()
+}
+
+priv fn micros(from: u64, to: u64) -> u64 {
+    to.saturating_sub(from) / 1000
+}

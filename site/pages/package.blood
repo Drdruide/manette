@@ -1,0 +1,9 @@
+/// The program that writes Manette's site: every page is HTML on disk before anybody asks for it.
+Package {
+    name: "pages"
+    version: "0.1.0"
+    entry: "pages.main"
+    deps: [
+        Dep { name: "manette", source: .Path { path: "../../blood" }, allow_ffi: true }
+    ]
+}

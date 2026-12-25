@@ -1,0 +1,55 @@
+/// Text into HTML, and values into the templates.
+namespace pages
+
+/// Text as HTML shows it.
+pub fn escaped(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// The app's own words, with the apostrophes of a printed page.
+pub fn worded(text: str) -> str {
+    escaped(text).replace("'", "’")
+}
+
+/// Text inside a JSON string, itself inside a page.
+pub fn quoted(text: str) -> str {
+    text.replace("\\", "\\\\").replace("\"", "\\\"").replace("<", "\\u003c")
+}
+
+pub struct Unknown { name: str }
+
+/// A template with each `{{name}}` replaced by its value. A name nobody gave is a fault, not a hole
+/// in a page.
+pub fn filled(template: str, values: [(str, str)]) -> str fails { Unknown } {
+    let page = std.text.with_capacity(template.len() * 2)
+    let at: u64 = 0
+    loop {
+        let open = std.text.find_from(template, "{{", at) ?? template.len()
+        page.push(template[at..open])
+        if open == template.len() {
+            return page
+        }
+        let close = std.text.find_from(template, "}}", open) ?? template.len()
+        let name = template[open + 2..close]
+        let found = for (known, value) in values {
+            if known == name {
+                page.push(value)
+                break true
+            }
+        } else { false }
+        if !found {
+            fail Unknown { name: name.clone() }
+        }
+        at = close + 2
+    }
+}
+
+test "puts the values in their places, and refuses a name nobody gave" {
+    assert filled("<b>{{a}}</b> {{b}}{{a}}", [("a", "1"), ("b", "2")])? == "<b>1</b> 21"
+    assert filled("no holes", [])? == "no holes"
+    let missing = try { filled("{{c}}", [("a", "1")])? } catch { Unknown { name } => "no ${name}" }
+    assert missing == "no c"
+    assert escaped("a < b & \"c\"") == "a &lt; b &amp; &quot;c&quot;"
+    assert worded("it's") == "it’s"
+    assert quoted("say \"hi\" </script>") == "say \\\"hi\\\" \\u003c/script>"
+}

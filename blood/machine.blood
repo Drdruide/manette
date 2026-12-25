@@ -1,0 +1,388 @@
+/// The Mac as a whole: its processor, its memory, its power, its network, its disks, its graphics.
+namespace manette
+
+/// What Mach, IOKit and the power sources say (mac/machine.m), to any thread.
+pub shareable extern service Machine {
+    fn core_ticks(@ptr mut ticks: [u32], room: u64) -> i32 = "manette_core_ticks"
+    fn memory_used() -> u64 = "manette_memory_used"
+    fn disk_bytes(mut read: u64, mut written: u64) -> i32 = "manette_disk_bytes"
+    fn graphics(mut percent: i32, mut cores: i32) -> i32 = "manette_graphics"
+    fn watts() -> f64 = "manette_watts"
+    fn battery_changed() -> i32 = "manette_battery_changed"
+    fn battery(mut percent: i32, mut plugged: i32, mut charging: i32, mut minutes: i32) -> i32 = "manette_battery"
+    fn nettop_start(seconds: u32, mut pid: i32) -> i32 = "manette_nettop_start"
+    fn nettop_read(terminal: i32, @ptr mut said: [u8], room: u64, wait: i32) -> i32 = "manette_nettop_read"
+    fn nettop_stop(terminal: i32, pid: i32) = "manette_nettop_stop"
+}
+
+@derive(Copy, Eq)
+pub enum Pressure {
+    Normal
+    Warning
+    Critical
+}
+
+/// The battery as macOS shows it in its menu, in Activity Monitor and in `pmset`. Its own gauge, in
+/// the I/O Registry, gives another time left: by the current of the moment.
+@derive(Copy, Eq)
+pub struct Battery {
+    percent: i32
+    plugged: bool
+    charging: bool
+    /// While it runs on battery, once macOS has an estimate.
+    minutes_left: Option<i32> = .None
+}
+
+pub struct Host {
+    cores: u64 = 0
+    /// Cores more than half busy.
+    busy_cores: u64 = 0
+    /// Share of the whole processor, 0 to 1.
+    cpu: f64 = 0.0
+    /// As Activity Monitor counts "Memory Used".
+    memory_used: u64 = 0
+    memory_total: u64 = 0
+    pressure: Pressure = .Normal
+    /// Watts drawn by the whole Mac, measured.
+    power: Option<f64> = .None
+    /// Where nothing measures them: the processes' own, added up.
+    power_estimated: Option<f64> = .None
+    battery: Option<Battery> = .None
+    /// Bytes a second, on every network interface with a link of its own.
+    net_in: f64 = 0.0
+    net_out: f64 = 0.0
+    /// Bytes a second, on every real disk.
+    disk_read: f64 = 0.0
+    disk_write: f64 = 0.0
+    /// Share of the graphics processor, 0 to 1.
+    gpu: Option<f64> = .None
+    gpu_cores: Option<i32> = .None
+    /// "Apple M4 Pro".
+    chip: str = ""
+}
+
+/// The best figure for the Mac's power: measured, else estimated.
+pub fn Host.watts(h: Host) -> f64 {
+    h.power ?? h.power_estimated ?? 0.0
+}
+
+/// Share of the memory in use, 0 to 1.
+pub fn Host.memory_share(h: Host) -> f64 {
+    if h.memory_total == 0 { 0.0 } else { h.memory_used.to_f64() / h.memory_total.to_f64() }
+}
+
+pub fn Host.net(h: Host) -> f64 {
+    h.net_in + h.net_out
+}
+
+/// What an interface has moved since it came up.
+@derive(Copy, Eq)
+pub struct Moved {
+    /// Its place in the kernel's table.
+    index: i32
+    bytes_in: u64
+    bytes_out: u64
+}
+
+/// Readings after which the battery is asked again, told of a change or not: a minute.
+priv const BATTERY_ASKED_AGAIN: u32 = 30
+
+pub struct MachineReader {
+    ticks: Vec<u32> = []
+    interfaces: Vec<Moved> = []
+    disk: Option<(u64, u64)> = .None
+    at: Option<u64> = .None
+    /// What does not change, asked at the first reading.
+    chip: str = ""
+    memory_total: u64 = 0
+    battery: Option<Battery> = .None
+    /// Readings since the battery was asked.
+    battery_readings: u32 = BATTERY_ASKED_AGAIN
+}
+
+pub fn MachineReader.new() -> MachineReader {
+    MachineReader {}
+}
+
+pub fn MachineReader.read(mut r: MachineReader) -> Host needs { Kernel, Machine, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let seconds: f64 = match r.at {
+        .Some(at) => now.saturating_sub(at).to_f64() / 1_000_000_000.0
+        .None => 0.0
+    }
+    r.at = .Some(now)
+    if r.memory_total == 0 {
+        r.chip = chip()
+        r.memory_total = memory_total()
+    }
+    let host = Host { memory_total: r.memory_total, chip: r.chip.clone() }
+
+    let ticks = core_ticks()
+    host.cores = ticks.len() / STATES
+    let load = load_between(r.ticks, ticks)
+    host.cpu = load.cpu
+    host.busy_cores = load.busy_cores
+    r.ticks = ticks
+
+    host.memory_used = Machine.memory_used()
+    host.pressure = match sysctl_number(c"kern.memorystatus_vm_pressure_level") ?? 0 {
+        4 => Pressure.Critical
+        2 => Pressure.Warning
+        _ => Pressure.Normal
+    }
+
+    let interfaces = interface_bytes()
+    let read: u64 = 0
+    let written: u64 = 0
+    let disk: Option<(u64, u64)> = if Machine.disk_bytes(mut read, mut written) > 0 { .Some((read, written)) } else { .None }
+    if seconds > 0.0 {
+        let (received, sent) = moved_between(r.interfaces, interfaces)
+        host.net_in = received.to_f64() / seconds
+        host.net_out = sent.to_f64() / seconds
+        if disk is .Some(after) && r.disk is .Some(before) {
+            host.disk_read = after.0.saturating_sub(before.0).to_f64() / seconds
+            host.disk_write = after.1.saturating_sub(before.1).to_f64() / seconds
+        }
+    }
+    r.interfaces = interfaces
+    r.disk = disk
+
+    let watts = Machine.watts()
+    if watts > 0.0 {
+        host.power = .Some(watts)
+    }
+    host.battery = r.battery_now()
+    let percent: i32 = -1
+    let cores: i32 = -1
+    if Machine.graphics(mut percent, mut cores) > 0 {
+        if percent >= 0 {
+            host.gpu = .Some(percent.to_f64() / 100.0)
+        }
+        if cores > 0 {
+            host.gpu_cores = .Some(cores)
+        }
+    }
+    host
+}
+
+/// The battery, asked when macOS says it changed and once a minute, not at each reading.
+priv fn MachineReader.battery_now(mut r: MachineReader) -> Option<Battery> needs { Machine } {
+    r.battery_readings += 1
+    let changed = Machine.battery_changed() != 0
+    if changed || r.battery_readings >= BATTERY_ASKED_AGAIN {
+        r.battery_readings = 0
+        r.battery = battery()
+    }
+    r.battery
+}
+
+/// `.None` on a Mac without a battery.
+pub fn battery() -> Option<Battery> needs { Machine } {
+    let percent: i32 = 0
+    let plugged: i32 = 0
+    let charging: i32 = 0
+    let minutes: i32 = -1
+    if Machine.battery(mut percent, mut plugged, mut charging, mut minutes) == 0 {
+        return .None
+    }
+    .Some(Battery { percent, plugged: plugged != 0, charging: charging != 0, minutes_left: if minutes > 0 { .Some(minutes) } else { .None } })
+}
+
+/// A core's ticks: user, system, idle, nice.
+priv const STATES: u64 = 4
+priv const IDLE: u64 = 2
+/// More cores than any Mac has.
+priv const MOST_CORES: u64 = 256
+
+priv fn core_ticks() -> Vec<u32> needs { Machine } {
+    let ticks: Vec<u32> = Vec.filled(MOST_CORES * STATES, 0)
+    let cores = positive(Machine.core_ticks(mut ticks, MOST_CORES * STATES).to_i64())
+    ticks.truncate(std.num.min(cores, MOST_CORES) * STATES)
+    ticks
+}
+
+@derive(Copy)
+pub struct Load {
+    cpu: f64 = 0.0
+    busy_cores: u64 = 0
+}
+
+/// The processor's load between two readings of its cores' ticks.
+pub fn load_between(before: Vec<u32>, after: Vec<u32>) -> Load {
+    if before.len() != after.len() {
+        return Load {}
+    }
+    let busy: u64 = 0
+    let total: u64 = 0
+    let load = Load {}
+    for core in 0..after.len() / STATES {
+        let core_total: u64 = 0
+        let idle: u64 = 0
+        for state in 0..STATES {
+            // The counters are 32 bits wide and start over: after 497 days at 100 ticks a second.
+            let spent = after[core * STATES + state].wrapping_sub(before[core * STATES + state]).to_u64()
+            core_total += spent
+            if state == IDLE {
+                idle = spent
+            }
+        }
+        let core_busy = core_total - idle
+        if core_busy * 2 > core_total {
+            load.busy_cores += 1
+        }
+        busy += core_busy
+        total += core_total
+    }
+    if total > 0 {
+        load.cpu = busy.to_f64() / total.to_f64()
+    }
+    load
+}
+
+/// Bytes in and out between two readings of the interfaces: of those in both.
+pub fn moved_between(before: Vec<Moved>, after: Vec<Moved>) -> (u64, u64) {
+    let received: u64 = 0
+    let sent: u64 = 0
+    for now in after {
+        for was in before {
+            if was.index == now.index {
+                received += now.bytes_in.saturating_sub(was.bytes_in)
+                sent += now.bytes_out.saturating_sub(was.bytes_out)
+            }
+        }
+    }
+    (received, sent)
+}
+
+/// `struct ifmibdata` of <net/if_mib.h>: its size, and where its fields are.
+priv const IFMIB_BYTES: u64 = 180
+priv const IFMIB_NAME_BYTES: u64 = 16
+priv const IFMIB_TYPE: u64 = 52
+priv const IFMIB_IN: u64 = 116
+priv const IFMIB_OUT: u64 = 124
+/// `IFT_ETHER`: what Wi-Fi and Ethernet interfaces say they are, and those made up for virtual
+/// machines too (`vmenet0`, `vmnet8`).
+priv const IFT_ETHER: u8 = 6
+
+/// Bytes in and out of each network interface since it came up, for the ones with a link of their
+/// own: Wi-Fi, Ethernet, AirDrop's. Not the loopback, nor a VPN's tunnel, a bridge or a virtual
+/// machine's interface, whose bytes go through one of those too and would count twice.
+///
+/// From the interfaces' table (`ifmib`): `getifaddrs` gives a program not Apple's the same counters
+/// cut to 32 bits and rounded to a kilobyte.
+pub fn interface_bytes() -> Vec<Moved> needs { Kernel } {
+    // `CTL_NET`, `PF_LINK`, `NETLINK_GENERIC`, `IFMIB_SYSTEM`, `IFMIB_IFCOUNT`.
+    let count_name: [i32; 5] = [4, 18, 0, 1, 1]
+    let count_bytes: [u8; 4] = [0; 4]
+    let size: u64 = 4
+    if Kernel.sysctl(mut count_name, 5, mut count_bytes, mut size, 0, 0) != 0 {
+        return []
+    }
+    let found: Vec<Moved> = []
+    for at in 0..positive(i32_at(count_bytes, 0).to_i64()) {
+        let index = at.to_i32() + 1
+        // `IFMIB_IFDATA`, the interface, `IFDATA_GENERAL`.
+        let name: [i32; 6] = [4, 18, 0, 2, index, 1]
+        let data: [u8; 180] = [0; 180]
+        let room = IFMIB_BYTES
+        // An index with no interface (one unplugged) fails and is skipped.
+        if Kernel.sysctl(mut name, 6, mut data, mut room, 0, 0) != 0 || data[IFMIB_TYPE] != IFT_ETHER {
+            continue
+        }
+        if has_a_link(text_until_nul(data, 0, IFMIB_NAME_BYTES)) {
+            found.push(Moved { index, bytes_in: std.bytes.load_u64_le(data, IFMIB_IN), bytes_out: std.bytes.load_u64_le(data, IFMIB_OUT) })
+        }
+    }
+    found
+}
+
+/// Whether an interface is named as macOS names those with a link: Ethernet, Wi-Fi and what is
+/// plugged in (`en`), AirDrop's (`awdl`, `llw`), the Wi-Fi shared with other devices (`ap`), then a
+/// number.
+pub fn has_a_link(name: str) -> bool {
+    for link in ["en", "awdl", "llw", "ap"] {
+        let number = name.strip_prefix(link) ?? continue
+        let _value = std.num.parse_u64(number) ?? continue
+        return true
+    }
+    false
+}
+
+/// "Apple M4 Pro"; empty when macOS does not say.
+priv fn chip() -> str needs { Kernel } {
+    let name: [u8; 256] = [0; 256]
+    let size: u64 = 256
+    if Kernel.sysctlbyname(c"machdep.cpu.brand_string", mut name, mut size, 0, 0) != 0 {
+        return ""
+    }
+    text_until_nul(name, 0, 256)
+}
+
+test "counts the interfaces with a link" {
+    for name in ["en0", "en12", "awdl0", "llw0", "ap1"] {
+        assert has_a_link(name)
+    }
+    for name in ["vmenet0", "vmnet8", "anpi0", "enx", "en", "bridge0", "utun3", "lo0"] {
+        assert !has_a_link(name)
+    }
+}
+
+test "the load is what is not idle, core by core" {
+    // Two cores over 100 ticks: one three quarters busy, one a quarter.
+    let load = load_between([0, 0, 0, 0, 10, 10, 10, 10], [50, 20, 25, 5, 30, 15, 85, 10])
+    assert near(load.cpu, 0.5) && load.busy_cores == 1
+    // The counters start over at 32 bits.
+    let wrapped = load_between([4_294_967_286, 0, 0, 0], [20, 0, 70, 0])
+    assert near(wrapped.cpu, 0.3) && wrapped.busy_cores == 0
+    // Another number of cores, and no time at all: nothing to say.
+    assert load_between([], [1, 2, 3, 4]).cpu == 0.0
+    assert load_between([1, 2, 3, 4], [1, 2, 3, 4]).cpu == 0.0
+}
+
+test "counts what the interfaces moved, not those that came or went" {
+    let before: Vec<Moved> = [Moved { index: 4, bytes_in: 100, bytes_out: 10 }, Moved { index: 5, bytes_in: 7, bytes_out: 7 }]
+    let after: Vec<Moved> = [Moved { index: 4, bytes_in: 350, bytes_out: 30 }, Moved { index: 9, bytes_in: 5000, bytes_out: 5000 }]
+    assert moved_between(before, after) == (250, 20)
+    // An interface that started over moved nothing known.
+    assert moved_between(after, before) == (0, 0)
+}
+
+test "reads this Mac" {
+    provide { Kernel, Machine, std.sys.Clock.Live } {
+        let reader = MachineReader.new()
+        let _first = reader.read()
+        std.sys.Clock.sleep(std.time.millis(200))
+        let host = reader.read()
+        assert host.cores > 0 && host.busy_cores <= host.cores
+        assert host.cpu > 0.0 && host.cpu <= 1.0
+        assert host.memory_used > 0 && host.memory_used < host.memory_total
+        assert host.watts() == 0.0 || (host.watts() > 0.5 && host.watts() < 500.0)
+        assert host.chip.starts_with("Apple")
+        assert (host.gpu ?? 0.0) <= 1.0
+    }
+}
+
+/// What `pmset -g batt` says: "-InternalBattery-0 (id=…)	76%; discharging; 5:32 remaining".
+priv fn pmset_says(battery: Battery) -> bool needs { std.sys.Process } {
+    let said = shell_says("/usr/bin/pmset -g batt") ?? return false
+    if !said.contains("\t${battery.percent}%;") {
+        return false
+    }
+    let minutes = battery.minutes_left ?? return true
+    let padded = if minutes % 60 < 10 { "0${minutes % 60}" } else { "${minutes % 60}" }
+    said.contains(" ${minutes / 60}:${padded} remaining")
+}
+
+test "the battery is what macOS says" {
+    provide { Machine, std.sys.SystemProcess } {
+        // macOS may bring its figures up to date between the two: asked again then.
+        let agreed = false
+        for _attempt in 0..3 {
+            let .Some(now) = battery() else {
+                return
+            }
+            agreed = agreed || pmset_says(now)
+        }
+        assert agreed
+    }
+}

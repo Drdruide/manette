@@ -1,0 +1,426 @@
+namespace manette
+
+/// The calls of macOS's kernel and of its libproc that the readings are made of. `ledger` is one
+/// call with three shapes: which of its arguments are numbers and which are buffers depends on the
+/// command. Any thread may make them: each writes only in the buffers of its caller.
+pub shareable extern service Kernel {
+    fn getuid() -> u32 = "getuid"
+    fn getpid() -> i32 = "getpid"
+    fn mach_timebase_info(@ptr mut info: [u32]) -> i32 = "mach_timebase_info"
+    fn sysctl(@ptr mut name: [i32], count: u32, @ptr mut old: [u8], mut size: u64, fresh: u64, fresh_size: u64) -> i32 = "sysctl"
+    fn sysctl_size(@ptr mut name: [i32], count: u32, old: u64, mut size: u64, fresh: u64, fresh_size: u64) -> i32 = "sysctl"
+    fn sysctlbyname(name: std.ffi.CStr, @ptr mut old: [u8], mut size: u64, fresh: u64, fresh_size: u64) -> i32 = "sysctlbyname"
+    fn proc_pid_rusage(pid: i32, flavor: i32, @ptr mut usage: [u64]) -> i32 = "proc_pid_rusage"
+    fn proc_pidpath(pid: i32, @ptr mut path: [u8], size: u32) -> i32 = "proc_pidpath"
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, @ptr mut info: [u64], size: i32) -> i32 = "proc_pidinfo"
+    fn coalition_usage(id: u64, @ptr mut usage: [u64], size: u64) -> i32 = "coalition_info_resource_usage"
+    fn ledger_info(command: i32, pid: u64, @ptr mut info: [u8], unused: u64) -> i32 = "ledger"
+    fn ledger_templates(command: i32, @ptr mut templates: [u8], mut count: i32, unused: u64) -> i32 = "ledger"
+    fn ledger_entries(command: i32, pid: u64, @ptr mut entries: [i64], mut count: i32) -> i32 = "ledger"
+    fn responsible_for(pid: i32) -> i32 = "responsibility_get_pid_responsible_for_pid"
+}
+
+/// A process as the kernel lists it.
+pub struct Process {
+    pid: i32
+    ppid: i32
+    /// The user it runs as.
+    user: u32
+    /// Microseconds since 1970.
+    started: u64
+    /// The executable's name, cut to 16 bytes.
+    name: str
+}
+
+/// `struct kinfo_proc` of <sys/sysctl.h>: its size, and where its fields are.
+priv const KINFO_PROC: u64 = 648
+priv const KINFO_STARTED: u64 = 0
+priv const KINFO_STATUS: u64 = 36
+priv const KINFO_PID: u64 = 40
+priv const KINFO_NAME: u64 = 243
+priv const KINFO_NAME_BYTES: u64 = 17
+priv const KINFO_USER: u64 = 420
+priv const KINFO_PPID: u64 = 560
+/// `SZOMB`: a process gone, which its parent has not yet waited for.
+priv const ZOMBIE: u8 = 5
+
+/// Every process, the kernel's included, in one call (`KERN_PROC_ALL`, what `ps` reads), into a
+/// buffer kept from the last call: the kernel is asked how large it must be only when it falls short.
+pub fn processes(mut listing: Vec<u8>) -> Vec<Process> needs { Kernel } {
+    // `CTL_KERN`, `KERN_PROC`, `KERN_PROC_ALL`.
+    let name: [i32; 3] = [1, 14, 0]
+    let listed: u64 = 0
+    for _attempt in 0..3 {
+        if listing.is_empty() {
+            let size: u64 = 0
+            if Kernel.sysctl_size(mut name, 3, 0, mut size, 0, 0) != 0 {
+                return []
+            }
+            // Room for the processes started by the next call, and the ones after.
+            listing.resize_u8(size + size / 4, 0)
+        }
+        let size = listing.len()
+        if Kernel.sysctl(mut name, 3, mut listing, mut size, 0, 0) == 0 {
+            listed = size
+            break
+        }
+        listing.clear()
+    }
+    let count = listed / KINFO_PROC
+    let found: Vec<Process> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = i * KINFO_PROC
+        if listing[at + KINFO_STATUS] == ZOMBIE {
+            continue
+        }
+        let seconds = std.bytes.load_i64_le(listing, at + KINFO_STARTED)
+        let micros = i32_at(listing, at + KINFO_STARTED + 8)
+        found.push(Process {
+            pid: i32_at(listing, at + KINFO_PID)
+            ppid: i32_at(listing, at + KINFO_PPID)
+            user: std.bytes.load_u32_le(listing, at + KINFO_USER)
+            started: positive(seconds) * 1_000_000 + positive(micros.to_i64())
+            name: text_until_nul(listing, at + KINFO_NAME, KINFO_NAME_BYTES)
+        })
+    }
+    found
+}
+
+priv fn i32_at(bytes: [u8], at: u64) -> i32 {
+    std.bytes.load_u32_le(bytes, at).to_i32()
+}
+
+priv fn positive(n: i64) -> u64 {
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+/// The text a C string holds, in at most `room` bytes from `at`.
+priv fn text_until_nul(bytes: [u8], at: u64, room: u64) -> str {
+    let length: u64 = 0
+    while length < room && bytes[at + length] != 0 {
+        length += 1
+    }
+    std.text.from_utf8_lossy(bytes[at..at + length])
+}
+
+/// `PROC_PIDPATHINFO_MAXSIZE`.
+priv const PATH_ROOM: u64 = 4096
+
+/// A process's executable, when macOS tells.
+pub fn path_of(pid: i32) -> Option<str> needs { Kernel } {
+    let buffer: [u8; 4096] = [0; 4096]
+    let length = Kernel.proc_pidpath(pid, mut buffer, PATH_ROOM.to_u32())
+    if length <= 0 {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(buffer[0..length.to_u64()]))
+}
+
+/// What a process of the user's own has used so far, by its own accounts (`proc_pid_rusage`): the
+/// clock Activity Monitor reads, the footprint it shows, the energy the chip measured.
+@derive(Copy)
+pub struct Accounts {
+    /// In the kernel's ticks.
+    ticks: u64
+    /// Bytes.
+    footprint: u64
+    /// Bytes read and written.
+    disk: u64
+    energy_nj: u64
+}
+
+/// `rusage_info_v6`, as <sys/resource.h> has it, in words: a UUID (two of them), then 56 counters.
+priv const RUSAGE_INFO_V6: i32 = 6
+priv const RUSAGE_USER_TIME: u64 = 2
+priv const RUSAGE_SYSTEM_TIME: u64 = 3
+priv const RUSAGE_FOOTPRINT: u64 = 9
+priv const RUSAGE_DISK_READ: u64 = 18
+priv const RUSAGE_DISK_WRITTEN: u64 = 19
+priv const RUSAGE_ENERGY_NJ: u64 = 42
+
+pub fn rusage(pid: i32) -> Option<Accounts> needs { Kernel } {
+    let words: [u64; 58] = [0; 58]
+    if Kernel.proc_pid_rusage(pid, RUSAGE_INFO_V6, mut words) != 0 {
+        return .None
+    }
+    .Some(Accounts {
+        ticks: words[RUSAGE_USER_TIME] + words[RUSAGE_SYSTEM_TIME]
+        footprint: words[RUSAGE_FOOTPRINT]
+        disk: words[RUSAGE_DISK_READ] + words[RUSAGE_DISK_WRITTEN]
+        energy_nj: words[RUSAGE_ENERGY_NJ]
+    })
+}
+
+/// `PROC_PIDCOALITIONINFO`: a process's coalitions, the one keeping its accounts first.
+priv const PROC_PIDCOALITIONINFO: i32 = 20
+
+/// The coalition keeping a process's accounts; 0 if none.
+pub fn coalition_of(pid: i32) -> u64 needs { Kernel } {
+    let info: [u64; 5] = [0; 5]
+    let written = Kernel.proc_pidinfo(pid, PROC_PIDCOALITIONINFO, 0, mut info, 40)
+    if written == 40 { info[0] } else { 0 }
+}
+
+/// A coalition's accounts as the kernel keeps them, those of its processes gone included.
+@derive(Copy)
+pub struct CoalitionAccounts {
+    /// In the kernel's ticks.
+    ticks: u64
+    energy_nj: u64
+    /// Bytes read and written.
+    disk: u64
+    /// What its graphics drew.
+    graphics_nj: u64
+    /// How many of its processes have ended.
+    exited: u64
+}
+
+/// `struct coalition_resource_usage` of xnu's <mach/coalition.h>, as words. It grows with each
+/// macOS, its new fields at its end (37 words on 13, 45 on 26): the kernel fills what it has of the
+/// buffer, and a word left as it was found is a field this macOS has not.
+priv const COALITION_WORDS: u64 = 64
+priv const UNFILLED: u64 = std.u64.MAX
+priv const COALITION_EXITED: u64 = 1
+priv const COALITION_CPU: u64 = 3
+priv const COALITION_READ: u64 = 6
+priv const COALITION_WRITTEN: u64 = 7
+priv const COALITION_ENERGY: u64 = 11
+/// Its processor time by priority: how many priorities, then each one's.
+priv const COALITION_PRIORITIES: u64 = 23
+priv const COALITION_BY_PRIORITY: u64 = 24
+/// From macOS 26.
+priv const COALITION_GRAPHICS_ENERGY: u64 = 41
+
+pub fn coalition_accounts(id: u64) -> Option<CoalitionAccounts> needs { Kernel } {
+    let words: [u64; 64] = [UNFILLED; 64]
+    if Kernel.coalition_usage(id, mut words, COALITION_WORDS * 8) != 0 {
+        return .None
+    }
+    // Its time by priority is kept by the precise clock, the one `proc_pid_rusage` reads; its
+    // `cpu_time` by the scheduler's ledgers, which count 1 to 15 % short.
+    let ticks = by_priority(words) ?? words[COALITION_CPU]
+    if ticks == UNFILLED {
+        return .None
+    }
+    .Some(CoalitionAccounts {
+        ticks
+        energy_nj: filled(words[COALITION_ENERGY])
+        disk: filled(words[COALITION_READ]) + filled(words[COALITION_WRITTEN])
+        graphics_nj: filled(words[COALITION_GRAPHICS_ENERGY])
+        exited: filled(words[COALITION_EXITED])
+    })
+}
+
+priv fn filled(word: u64) -> u64 {
+    if word == UNFILLED { 0 } else { word }
+}
+
+/// A coalition's processor time, every priority's added up, where this macOS keeps them.
+priv fn by_priority(words: [u64]) -> Option<u64> {
+    let count = words[COALITION_PRIORITIES]
+    if count < 1 || count > COALITION_WORDS - COALITION_BY_PRIORITY {
+        return .None
+    }
+    let sum: u64 = 0
+    for at in COALITION_BY_PRIORITY..COALITION_BY_PRIORITY + count {
+        if words[at] == UNFILLED {
+            return .None
+        }
+        sum += words[at]
+    }
+    .Some(sum)
+}
+
+/// Where a task's ledger keeps its processor time and its footprint. Its entries are found by their
+/// names: their order is each macOS's own.
+@derive(Copy)
+pub struct LedgerLayout {
+    entries: u64
+    cpu: u64
+    footprint: u64
+}
+
+priv const LEDGER_INFO: i32 = 0
+priv const LEDGER_ENTRY_INFO: i32 = 1
+priv const LEDGER_TEMPLATE_INFO: i32 = 2
+/// `struct ledger_info`, 48 bytes: a name of 32, an id, then how many entries a ledger has.
+priv const LEDGER_INFO_ENTRIES: u64 = 40
+/// `struct ledger_template_info`: the name of an entry, its group, its unit, 32 bytes each.
+priv const TEMPLATE_BYTES: u64 = 96
+priv const TEMPLATE_NAME_BYTES: u64 = 32
+/// `struct ledger_entry_info`, in words: balance, credit, debit, limit, refill period, last refill.
+priv const ENTRY_WORDS: u64 = 6
+priv const ENTRY_BALANCE: u64 = 0
+priv const ENTRY_CREDIT: u64 = 1
+
+pub fn ledger_layout() -> Option<LedgerLayout> needs { Kernel } {
+    let info: [u8; 48] = [0; 48]
+    if Kernel.ledger_info(LEDGER_INFO, Kernel.getpid().to_u64(), mut info, 0) != 0 {
+        return .None
+    }
+    let entries = std.bytes.load_i64_le(info, LEDGER_INFO_ENTRIES)
+    if entries < 1 || entries > 4096 {
+        return .None
+    }
+    let count: i32 = entries.to_i32()
+    let templates: Vec<u8> = Vec.filled(entries.to_u64() * TEMPLATE_BYTES, 0)
+    if Kernel.ledger_templates(LEDGER_TEMPLATE_INFO, mut templates, mut count, 0) != 0 {
+        return .None
+    }
+    let found = positive(count.to_i64())
+    let cpu = template_named(templates, found, "cpu_time")?
+    let footprint = template_named(templates, found, "phys_footprint")?
+    .Some(LedgerLayout { entries: found, cpu, footprint })
+}
+
+priv fn template_named(templates: [u8], count: u64, name: str) -> Option<u64> {
+    for at in 0..count {
+        if text_until_nul(templates, at * TEMPLATE_BYTES, TEMPLATE_NAME_BYTES) == name {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+/// A task's ledger: its processor time by the scheduler's count, in the kernel's ticks, and its
+/// footprint in bytes. Open to an app that is not sandboxed, for every process, the kernel's
+/// included. `entries` is a buffer kept from one call to the next.
+pub fn ledger_of(pid: i32, layout: LedgerLayout, mut entries: Vec<i64>) -> Option<(u64, u64)> needs { Kernel } {
+    if entries.len() != layout.entries * ENTRY_WORDS {
+        entries = Vec.filled(layout.entries * ENTRY_WORDS, 0)
+    }
+    let count: i32 = layout.entries.to_i32()
+    let status = Kernel.ledger_entries(LEDGER_ENTRY_INFO, pid.to_u64(), mut entries, mut count)
+    if status != 0 || positive(count.to_i64()) <= std.num.max(layout.cpu, layout.footprint) {
+        return .None
+    }
+    let ticks = positive(entries[layout.cpu * ENTRY_WORDS + ENTRY_CREDIT])
+    let footprint = positive(entries[layout.footprint * ENTRY_WORDS + ENTRY_BALANCE])
+    .Some((ticks, footprint))
+}
+
+/// The process macOS holds responsible for this one, when another. Answered for the user's own
+/// processes only.
+pub fn responsible_for(pid: i32) -> Option<i32> needs { Kernel } {
+    let responsible = Kernel.responsible_for(pid)
+    if responsible > 0 && responsible != pid { .Some(responsible) } else { .None }
+}
+
+/// Nanoseconds in a tick of the counters above (1 on Intel, 125/3 on Apple silicon).
+pub fn timebase() -> f64 needs { Kernel } {
+    let info: [u32; 2] = [0, 0]
+    let _status = Kernel.mach_timebase_info(mut info)
+    if info[1] == 0 { 1.0 } else { info[0].to_f64() / info[1].to_f64() }
+}
+
+/// A number the kernel gives by name, 32 or 64 bits wide; nothing for a name this macOS has not.
+pub fn sysctl_number(name: std.ffi.CStr) -> Option<u64> needs { Kernel } {
+    let value: [u8; 8] = [0; 8]
+    let size: u64 = 8
+    if Kernel.sysctlbyname(name, mut value, mut size, 0, 0) != 0 {
+        return .None
+    }
+    if size == 8 {
+        .Some(std.bytes.load_u64_le(value, 0))
+    } else if size == 4 {
+        .Some(std.bytes.load_u32_le(value, 0).to_u64())
+    } else {
+        .None
+    }
+}
+
+/// The memory the Mac has, in bytes.
+pub fn memory_total() -> u64 needs { Kernel } {
+    sysctl_number(c"hw.memsize") ?? 0
+}
+
+test "reads numbers by name" {
+    provide { Kernel } {
+        assert memory_total() >= 1_073_741_824
+        assert sysctl_number(c"manette.none") == .None
+    }
+}
+
+test "lists every process" {
+    provide { Kernel } {
+        let listing: Vec<u8> = []
+        let found = processes(mut listing)
+        let again = processes(mut listing)
+        assert found.len() > 50 && again.len() + 20 > found.len()
+        let me = Kernel.getpid()
+        let launchd = false
+        let kernel = false
+        let own = false
+        for process in found {
+            if process.pid == 1 && process.name == "launchd" && process.user == 0 {
+                launchd = true
+            }
+            if process.pid == 0 && process.name == "kernel_task" {
+                kernel = true
+            }
+            if process.pid == me && process.started > 1_700_000_000_000_000 && process.user == Kernel.getuid() {
+                own = true
+            }
+        }
+        assert launchd
+        assert kernel
+        assert own
+    }
+}
+
+test "reads the ledger of any process" {
+    provide { Kernel } {
+        let .Some(layout) = ledger_layout() else {
+            assert false
+            return
+        }
+        let entries: Vec<i64> = []
+        let pids: [i32; 3] = [0, 1, Kernel.getpid()]
+        for pid in pids {
+            let .Some(pair) = ledger_of(pid, layout, mut entries) else {
+                assert false
+                return
+            }
+            assert pair.0 > 0 && pair.1 > 0
+        }
+    }
+}
+
+test "the ledger and the process agree on the footprint" {
+    provide { Kernel } {
+        let pid = Kernel.getpid()
+        let .Some(layout) = ledger_layout() else {
+            assert false
+            return
+        }
+        let entries: Vec<i64> = []
+        let .Some(pair) = ledger_of(pid, layout, mut entries) else {
+            assert false
+            return
+        }
+        let .Some(own) = rusage(pid) else {
+            assert false
+            return
+        }
+        let apart = if pair.1 > own.footprint { pair.1 - own.footprint } else { own.footprint - pair.1 }
+        assert apart < 4 * 1024 * 1024
+    }
+}
+
+test "knows this process" {
+    provide { Kernel } {
+        let pid = Kernel.getpid()
+        assert timebase() > 0.0
+        assert coalition_of(pid) > 0
+        let .Some(path) = path_of(pid) else {
+            assert false
+            return
+        }
+        assert path.starts_with("/")
+        let .Some(accounts) = coalition_accounts(coalition_of(pid)) else {
+            assert false
+            return
+        }
+        assert accounts.ticks > 0
+    }
+}

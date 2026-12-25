@@ -1,0 +1,10 @@
+/// Manette's own window, in a web page: the app's drawing code on an imaginary Mac, for the site.
+Package {
+    name: "demo"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "manette", source: .Path { path: "../../blood" }, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+    ffi: Ffi { symbols: ["open_window", "close_window", "step_window", "next_reading", "show_dark", "search_for", "read_*"] }
+}

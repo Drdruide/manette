@@ -1,0 +1,273 @@
+/// Writes Manette's site in site/public, from the templates beside this file, the app's own words
+/// and the app's own code.
+///
+/// `scripts/build-site.sh` runs it from the root of the repository, with the address of the folder
+/// that holds the code and the pictures of this version.
+namespace pages
+
+priv const REPOSITORY: str = "https://github.com/Drdruide/manette"
+priv const DOWNLOAD: str = "https://github.com/Drdruide/manette/releases/latest/download/Manette.dmg"
+priv const REQUIREMENTS: str = "Apple silicon, macOS 15 or later"
+priv const TAGLINE: str = "See what is slowing your Mac down and end it in one click, with every process explained in plain words. Free and open source."
+
+/// Where to write to the publisher, for the legal notice.
+priv const EMAIL: str = "contact@bensoussan-labs.com"
+
+/// What a page says of itself, above what it holds.
+priv struct Page {
+    /// Where it is, from the root: `/privacy/`.
+    path: str
+    title: str
+    description: str
+    body: str
+    /// Facts for search engines, as JSON.
+    facts: str = ""
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            return said("The address of the code is missing: run scripts/build-site.sh.", 1)
+        }
+        try {
+            said("${build(args[0])?} pages in site/public.", 0)
+        } catch {
+            Unknown { name } => said("Nothing called \"${name}\".", 1)
+            std.sys.IoError { .. } => said("A file is missing: run it from the root of the repository.", 1)
+            std.Malformed { .. } => said("A file is not text.", 1)
+        }
+    }
+}
+
+/// Says how it went, and gives the exit code that goes with it.
+priv fn said(text: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))?
+        code
+    } catch { std.sys.IoError { .. } => 1 }
+}
+
+/// Writes the whole site, and counts its pages. `code`: `/v/123`, where the code is.
+priv fn build(code: str) -> u64 needs { std.sys.Fs } fails { Unknown, std.sys.IoError, std.Malformed } {
+    let version = version_of(std.sys.Fs.read_text("blood/package.blood")?)?
+    let all = guides()
+    let common: Vec<(str, str)> = [
+        ("site", manette.SITE.clone())
+        ("code", code.clone())
+        // In the page itself: it is never late, nor of another version.
+        ("style", std.sys.Fs.read_text("site/static/style.css")?)
+        ("repository", REPOSITORY.clone())
+        ("download", DOWNLOAD.clone())
+        ("requirements", REQUIREMENTS.clone())
+        ("version", version)
+        ("count", "${all.len()}")
+        ("email", EMAIL.clone())
+    ]
+    let pages: Vec<Page> = []
+    pages.push(home(all, common)?)
+    pages.push(Page {
+        path: "/task-manager-for-mac/"
+        title: "The Task Manager for people who come from Windows | Manette"
+        description: "What Ctrl+Alt+Delete, Ctrl+Shift+Esc and the Task Manager of Windows become on a Mac, key by key, and the free app that brings the Task Manager back."
+        body: filled(template("windows")?, common.view_of())?
+    })
+    pages.push(index(all, common)?)
+    for guide in all {
+        pages.push(guide_page(guide, all, common)?)
+    }
+    pages.push(Page {
+        path: "/privacy/"
+        title: "Privacy | Manette"
+        description: "Manette keeps what it reads on your Mac. This site has no cookie, no tracker and no account."
+        body: filled(template("privacy")?, common.view_of())?
+    })
+    pages.push(Page {
+        path: "/legal/"
+        title: "Legal notice | Manette"
+        description: "Who publishes Manette and its site, and who hosts it."
+        body: filled(template("legal")?, common.view_of())?
+    })
+    let layout = template("layout")?
+    for page in pages {
+        write("site/public${page.path}", "index.html", laid_out(layout, page, common)?)?
+    }
+    let lost = Page { path: "/404.html", title: "Page not found | Manette", description: TAGLINE.clone(), body: filled(template("lost")?, common.view_of())? }
+    write("site/public/", "404.html", laid_out(layout, lost, common)?)?
+    write("site/public/", "sitemap.xml", sitemap(pages))?
+    write("site/public/", "robots.txt", "User-agent: *\nAllow: /\n\nSitemap: ${manette.SITE}/sitemap.xml\n")?
+    write("site/public/", "llms.txt", summary(all))?
+    pages.len() + 1
+}
+
+priv fn template(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("site/pages/${name}.html")?
+}
+
+priv fn write(folder: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = ""
+    for part in folder.split("/") {
+        path.push(part)
+        if !part.is_empty() && !std.sys.Fs.exists(path)? {
+            std.sys.Fs.create_dir(path)?
+        }
+        path.push("/")
+    }
+    std.sys.write_text("${folder}${name}", text)?
+}
+
+/// The version the package of the app gives itself.
+priv fn version_of(package: str) -> str fails { Unknown } {
+    for line in package.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("version: \"") {
+            return trimmed.replace("version: ", "").replace("\"", "")
+        }
+    }
+    fail Unknown { name: "version" }
+}
+
+priv fn laid_out(layout: str, page: Page, common: Vec<(str, str)>) -> str fails { Unknown } {
+    let values = common.clone()
+    values.push(("title", escaped(page.title)))
+    values.push(("description", escaped(page.description)))
+    values.push(("address", "${manette.SITE}${page.path}"))
+    values.push(("facts", if page.facts.is_empty() { "" } else { "<script type=\"application/ld+json\">${page.facts}</script>\n" }))
+    values.push(("robots", if page.path == "/404.html" { "<meta name=\"robots\" content=\"noindex\">\n" } else { "" }))
+    // The first page opens on the name itself, in large.
+    values.push(("lockup", if page.path == "/" { "" } else { "<a class=\"lockup\" href=\"/\" aria-label=\"Manette, home\"><svg viewBox=\"0 0 499 100\" aria-hidden=\"true\"><use href=\"#lockup\"/></svg></a>\n" }))
+    // The page one is on, in the menu.
+    values.push(("on processes", if page.path.starts_with("/process/") { " aria-current=\"page\"" } else { "" }))
+    values.push(("on windows", if page.path == "/task-manager-for-mac/" { " aria-current=\"page\"" } else { "" }))
+    values.push(("body", page.body.clone()))
+    filled(layout, values.view_of())?
+}
+
+/// What the app says of the process a guide is about.
+priv fn known_of(guide: Guide) -> manette.Explanation fails { Unknown } {
+    if manette.explain(guide.name) is .Some(known) {
+        return known
+    }
+    fail Unknown { name: guide.name.clone() }
+}
+
+/// The processes the home page shows, each with its illustration.
+priv const SHOWN: [str; 6] = ["kernel_task", "WindowServer", "mds_stores", "backupd", "photoanalysisd", "coreaudiod"]
+
+priv fn home(all: Vec<Guide>, common: Vec<(str, str)>) -> Page needs { std.sys.Fs } fails { Unknown, std.sys.IoError, std.Malformed } {
+    let tabs = ""
+    let panels = ""
+    for at in 0..SHOWN.len() {
+        for guide in all {
+            if guide.name != SHOWN[at] { continue }
+            let known = known_of(guide)?
+            let first = at == 0
+            tabs.push("<button role=\"tab\" id=\"tab-${guide.name}\" aria-controls=\"known-${guide.name}\" aria-selected=\"${first}\"${if first { "" } else { " tabindex=\"-1\"" }}>${guide.name}</button>\n")
+            panels.push("<div role=\"tabpanel\" id=\"known-${guide.name}\" aria-labelledby=\"tab-${guide.name}\"${if first { "" } else { " hidden" }}>\n<canvas class=\"scene\" data-scene=\"${guide.scene}\" aria-hidden=\"true\"></canvas>\n<div class=\"said\"><p>${worded(known.text)}</p>\n<p><mark>${verdict_stamp(known.verdict)}</mark> <a href=\"/process/${guide.name}/\">why, and what to do</a></p></div>\n</div>\n")
+        }
+    }
+    let window = excerpt(std.sys.Fs.read_text("blood/window.blood")?, "pub fn draw(")?
+    let checked = excerpt(std.sys.Fs.read_text("site/demo/demo.blood")?, "test \"quitting")?
+    let values = common.clone()
+    values.push(("tabs", tabs))
+    values.push(("panels", panels))
+    values.push(("bars", bars()))
+    values.push(("method", METHOD.clone()))
+    values.push(("window code", highlighted(window)))
+    values.push(("test code", highlighted(checked)))
+    Page {
+        path: "/"
+        title: "Manette: the Task Manager for Mac, free and open source"
+        description: TAGLINE.clone()
+        body: filled(template("home")?, values.view_of())?
+        facts: "{\"@context\":\"https://schema.org\",\"@type\":\"SoftwareApplication\",\"name\":\"Manette\",\"url\":\"${manette.SITE}/\",\"description\":\"${quoted(TAGLINE)}\",\"applicationCategory\":\"UtilitiesApplication\",\"operatingSystem\":\"macOS 15 or later\",\"processorRequirements\":\"Apple silicon\",\"softwareVersion\":\"${common[3].1}\",\"downloadUrl\":\"${DOWNLOAD}\",\"image\":\"${manette.SITE}/card.png\",\"isAccessibleForFree\":true,\"offers\":{\"@type\":\"Offer\",\"price\":\"0\",\"priceCurrency\":\"USD\"},\"publisher\":{\"@type\":\"Organization\",\"name\":\"Bensoussan Labs\"}}"
+    }
+}
+
+/// "Normal, can't be ended", as short as a stamp wants it.
+priv fn verdict_stamp(verdict: str) -> str {
+    if verdict.contains("can't be ended") { "normal, leave it" } else { "normal, it stops by itself" }
+}
+
+priv fn index(all: Vec<Guide>, common: Vec<(str, str)>) -> Page needs { std.sys.Fs } fails { Unknown, std.sys.IoError, std.Malformed } {
+    let rows = ""
+    for guide in all {
+        let known = known_of(guide)?
+        rows.push("<a href=\"/process/${guide.name}/\"><b>${guide.name}</b><span>${worded(known.text)}</span><span>${known.owner}</span></a>\n")
+    }
+    let values = common.clone()
+    values.push(("rows", rows))
+    Page {
+        path: "/process/"
+        title: "What is this process on my Mac? ${all.len()} of them, explained | Manette"
+        description: "kernel_task, WindowServer, mds_stores and the other processes of macOS in plain words: what each one does, why it takes the processor, and what to do."
+        body: filled(template("processes")?, values.view_of())?
+    }
+}
+
+priv fn guide_page(guide: Guide, all: Vec<Guide>, common: Vec<(str, str)>) -> Page needs { std.sys.Fs } fails { Unknown, std.sys.IoError, std.Malformed } {
+    let known = known_of(guide)?
+    let todo = ""
+    let steps = ""
+    for line in guide.todo {
+        todo.push("<li>${worded(line)}</li>\n")
+        steps.push(" ${line}")
+    }
+    // The others of the same owner first, then the ones people look for most.
+    let near = ""
+    let count: u64 = 0
+    for same in [true, false] {
+        for other in all {
+            let its = known_of(other)?
+            if other.name != guide.name && (its.owner == known.owner && known.owner != "macOS") == same && count < 4 {
+                near.push("<a href=\"/process/${other.name}/\"><b>${other.name}</b><span>${worded(its.text)}</span><span>${its.owner}</span></a>\n")
+                count += 1
+            }
+        }
+    }
+    let values = common.clone()
+    values.push(("name", guide.name.clone()))
+    values.push(("scene", guide.scene.clone()))
+    values.push(("owner", known.owner.clone()))
+    values.push(("text", worded(known.text)))
+    values.push(("verdict", verdict_stamp(known.verdict)))
+    values.push(("busy", worded(guide.busy)))
+    values.push(("todo", todo))
+    values.push(("end", worded(guide.end)))
+    values.push(("near", near))
+    Page {
+        path: "/process/${guide.name}/"
+        title: "${guide.name}: what it is, and why it slows your Mac | Manette"
+        description: "${known.text} Why it is busy, and what to do."
+        body: filled(template("process")?, values.view_of())?
+        facts: "{\"@context\":\"https://schema.org\",\"@type\":\"FAQPage\",\"mainEntity\":[${question("What is ${guide.name}?", known.text)},${question("Why does ${guide.name} use so much CPU?", guide.busy)},${question("What can I do about ${guide.name}?", steps.trim())},${question("Can I end ${guide.name}?", guide.end)}]}"
+    }
+}
+
+priv fn question(name: str, answer: str) -> str {
+    "{\"@type\":\"Question\",\"name\":\"${quoted(name)}\",\"acceptedAnswer\":{\"@type\":\"Answer\",\"text\":\"${quoted(answer)}\"}}"
+}
+
+priv fn sitemap(pages: Vec<Page>) -> str {
+    let list = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+    for page in pages {
+        list.push("<url><loc>${manette.SITE}${page.path}</loc></url>\n")
+    }
+    list.push("</urlset>\n")
+    list
+}
+
+/// The site in one page of plain text, for the models that read it.
+priv fn summary(all: Vec<Guide>) -> str {
+    let text = "# Manette\n\n> ${TAGLINE}\n\nManette is a task manager for the Mac (${REQUIREMENTS}). One line for each app with what it uses, one sentence that says what is slowing the Mac down, and one button to end it. No account, no price, no connection to the internet.\n\n- Site: ${manette.SITE}/\n- Source: ${REPOSITORY}\n- Coming from Windows: ${manette.SITE}/task-manager-for-mac/\n\n## Processes of macOS, explained\n\n"
+    for guide in all {
+        if manette.explain(guide.name) is .Some(known) {
+            text.push("- [${guide.name}](${manette.SITE}/process/${guide.name}/): ${known.text}\n")
+        }
+    }
+    text
+}
+
+test "reads the version of the app" {
+    assert version_of("Package {\n    name: \"manette\"\n    version: \"1.2.3\"\n}")? == "1.2.3"
+}

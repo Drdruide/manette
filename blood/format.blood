@@ -1,0 +1,170 @@
+/// How numbers read, and how heavy each one is (0 to 4, the strength of the graphite behind it).
+namespace manette
+
+priv const KB: f64 = 1024.0
+priv const MB: f64 = 1_048_576.0
+priv const GB: f64 = 1_073_741_824.0
+
+/// `31.2%`, `0%` below a twentieth of a percent.
+pub fn percent(fraction: f64) -> str {
+    let value = fraction * 100.0
+    if value < 0.05 {
+        return "0%"
+    }
+    "${std.text.fmt_f64_fixed_ties_even(value, 1)}%"
+}
+
+/// `812 MB`, `6.2 GB`, `640 KB`: the unit is the one the rounded number is under 1024 of.
+pub fn bytes(count: u64) -> str {
+    let size = count.to_f64()
+    if size >= GB - MB / 2.0 {
+        "${std.text.fmt_f64_fixed_ties_even(size / GB, 1)} GB"
+    } else if size >= MB - KB / 2.0 {
+        "${std.text.fmt_f64_fixed_ties_even(size / MB, 0)} MB"
+    } else {
+        "${std.text.fmt_f64_fixed_ties_even(size / KB, 0)} KB"
+    }
+}
+
+/// `16 GB` for the memory a Mac has.
+pub fn whole_gb(count: u64) -> str {
+    "${std.text.fmt_f64_fixed_ties_even(count.to_f64() / GB, 0)} GB"
+}
+
+/// `11.2` for `11.2 of 16 GB`.
+pub fn gb_figure(count: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(count.to_f64() / GB, 1)
+}
+
+/// Megabits a second, as connections are sold: `1.8 Mb/s`.
+pub fn rate(bytes_per_second: f64) -> str {
+    "${megabits(bytes_per_second)} Mb/s"
+}
+
+/// `1.8` for `1.8 Mb/s`: a decimal under a hundred, `0` for what would read `0.0`.
+pub fn megabits(bytes_per_second: f64) -> str {
+    let value = bytes_per_second * 8.0 / 1_000_000.0
+    if value < 0.05 {
+        return "0"
+    }
+    std.text.fmt_f64_fixed_ties_even(value, if value < 99.95 { 1 } else { 0 })
+}
+
+/// `9.4 MB/s` for a disk.
+pub fn disk_rate(bytes_per_second: f64) -> str {
+    "${megabytes(bytes_per_second)} MB/s"
+}
+
+/// `9.4` for `9.4 MB/s`: a decimal under ten.
+pub fn megabytes(bytes_per_second: f64) -> str {
+    let value = bytes_per_second / 1_000_000.0
+    std.text.fmt_f64_fixed_ties_even(value, if value < 9.95 { 1 } else { 0 })
+}
+
+/// `14.8` for `14.8 W`.
+pub fn watts_figure(power: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(power, 1)
+}
+
+/// `47` for `47%`, of a share between 0 and 1.
+pub fn whole_percent(fraction: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(fraction * 100.0, 0)
+}
+
+/// `5 h 10 min`, `42 min`.
+pub fn duration(minutes: i32) -> str {
+    let hours = minutes / 60
+    let left = minutes % 60
+    if hours == 0 {
+        "${left} min"
+    } else if left == 0 {
+        "${hours} h"
+    } else {
+        "${hours} h ${left} min"
+    }
+}
+
+priv const LOW_WATTS: f64 = 1.0
+priv const HIGH_WATTS: f64 = 4.0
+
+/// Three steps only, as the words: low, moderate, high.
+pub fn energy_level(power: f64) -> u8 {
+    if power < LOW_WATTS {
+        0
+    } else if power < HIGH_WATTS {
+        2
+    } else {
+        4
+    }
+}
+
+/// Activity Monitor's words for the energy an app uses.
+pub fn energy(power: f64) -> str {
+    match energy_level(power) {
+        0 => "Low"
+        2 => "Moderate"
+        _ => "High"
+    }
+}
+
+priv fn level(value: f64, steps: [f64; 4]) -> u8 {
+    let reached: u8 = 0
+    for step in steps {
+        if value < step {
+            return reached
+        }
+        reached += 1
+    }
+    reached
+}
+
+/// Share of the whole processor.
+pub fn cpu_level(fraction: f64) -> u8 {
+    level(fraction, [0.02, 0.06, 0.15, 0.25])
+}
+
+/// Share of the Mac's memory.
+pub fn memory_level(count: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 0
+    }
+    level(count.to_f64() / total.to_f64(), [0.02, 0.06, 0.15, 0.30])
+}
+
+/// A network rate, in megabits a second.
+pub fn net_level(bytes_per_second: f64) -> u8 {
+    level(bytes_per_second * 8.0 / 1_000_000.0, [0.05, 0.5, 2.0, 8.0])
+}
+
+test "reads as the mockups" {
+    assert percent(0.312) == "31.2%"
+    assert percent(0.0001) == "0%"
+    assert bytes(812 * 1024 * 1024) == "812 MB"
+    assert bytes((6.2 * GB).to_u64()) == "6.2 GB"
+    assert rate(225_000.0) == "1.8 Mb/s" && rate(10.0) == "0 Mb/s"
+    assert disk_rate(9_400_000.0) == "9.4 MB/s" && disk_rate(400_000.0) == "0.4 MB/s"
+    assert duration(310) == "5 h 10 min" && duration(42) == "42 min" && duration(120) == "2 h"
+    assert gb_figure((11.2 * GB).to_u64()) == "11.2" && whole_gb(24 * 1024 * 1024 * 1024) == "24 GB"
+    assert watts_figure(14.84) == "14.8" && whole_percent(0.466) == "47"
+}
+
+test "rounds into the next unit" {
+    assert bytes(1023 * 1024 * 1024 + 900 * 1024) == "1.0 GB"
+    assert bytes(1023 * 1024 * 1024) == "1023 MB"
+    assert bytes(640 * 1024) == "640 KB"
+    assert bytes(1024 * 1024 - 100) == "1 MB"
+    assert megabits(99_960_000.0 / 8.0) == "100" && megabits(99_940_000.0 / 8.0) == "99.9"
+    assert megabytes(9_960_000.0) == "10"
+}
+
+test "levels match the mockups" {
+    let total: u64 = 16 * 1024 * 1024 * 1024
+    // Chrome, Cursor, Slack, Notion, Messages.
+    assert cpu_level(0.312) == 4 && cpu_level(0.068) == 2 && cpu_level(0.041) == 1 && cpu_level(0.011) == 0 && cpu_level(0.002) == 0
+    assert memory_level((6.2 * GB).to_u64(), total) == 4
+    assert memory_level((1.9 * GB).to_u64(), total) == 2
+    assert memory_level(512 * 1024 * 1024, total) == 1
+    assert memory_level(96 * 1024 * 1024, total) == 0
+    assert net_level(1_000.0) == 0 && net_level(225_000.0) == 2 && net_level(2_000_000.0) == 4
+    assert energy(0.5) == "Low" && energy(2.0) == "Moderate" && energy(9.0) == "High"
+}

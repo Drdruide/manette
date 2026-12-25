@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<meta name="description" content="{{description}}">
+{{robots}}<link rel="canonical" href="{{address}}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Manette">
+<meta property="og:title" content="{{title}}">
+<meta property="og:description" content="{{description}}">
+<meta property="og:url" content="{{address}}">
+<meta property="og:image" content="{{site}}/card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#0b0a0a">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="preload" href="/fonts/openmono-kinky-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/openmono-brand-700.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+{{style}}</style>
+<script type="module" src="{{code}}/page.js"></script>
+{{facts}}</head>
+<body>
+<svg class="filters" aria-hidden="true">
+<symbol id="lockup" viewBox="0 0 499 100"><path d="M0 62a11 11 0 0 1 22 0v27a11 11 0 0 1-22 0zM33 11a11 11 0 0 1 22 0v78a11 11 0 0 1-22 0zM66 42a11 11 0 0 1 22 0v47a11 11 0 0 1-22 0z"/><path transform="translate(104)" d="M4.4 100V0H34.9L43.3 61L51.6 0H82.4V100H64.1V28L52.6 100H34.7L22.5 28V100ZM89.9 100 99.5 0H133.5L143 100H124L122.6 83.9H110.6L109.3 100ZM112 67.9H121.1L116.7 17H115.8ZM150.5 100V0H171L180.2 47.9V0H199.5V100H180L170 50V100ZM209.8 100V0H249.8V19.3H230.1V38.8H249V57.6H230.1V80.5H251.1V100ZM267.6 100V19.2H255.7V0H299.5V19.2H287.6V100ZM315 100V19.2H303.1V0H346.9V19.2H335V100ZM353.8 100V0H393.8V19.3H374.1V38.8H393V57.6H374.1V80.5H395.1V100Z"/></symbol>
+<filter id="ink" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB"><feTurbulence type="fractalNoise" baseFrequency=".025 .0325" numOctaves="2" seed="3" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="1.9" xChannelSelector="R" yChannelSelector="G"/></filter>
+<filter id="stamp" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB"><feTurbulence type="fractalNoise" baseFrequency=".055 .085" numOctaves="2" seed="7" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"/></filter>
+<filter id="stamp-2" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB"><feTurbulence type="fractalNoise" baseFrequency=".055 .085" numOctaves="2" seed="31" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"/></filter>
+</svg>
+<a class="skip" href="#main">skip to the page</a>
+<header class="page top">
+{{lockup}}<nav aria-label="Main">
+<a href="/process/"{{on processes}}>processes <span>[{{count}}]</span></a>
+<a href="/task-manager-for-mac/" class="wide"{{on windows}}>coming from Windows</a>
+<a href="{{repository}}" class="out">GitHub</a>
+</nav>
+</header>
+{{body}}
+<footer class="foot">
+<div class="page">
+<nav aria-label="Site">
+<a href="/privacy/">privacy</a>
+<a href="/legal/">legal</a>
+</nav>
+<p class="quiet">by Bensoussan Labs</p>
+</div>
+</footer>
+</body>
+</html>

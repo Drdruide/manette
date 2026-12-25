@@ -1,0 +1,206 @@
+/// What only AppKit knows or does: the apps in the Dock, and quitting them.
+namespace manette
+
+/// What any thread may ask of AppKit, through `mac/apps.m`: Apple says `NSRunningApplication` is
+/// thread safe, and waking the window up writes a byte to a pipe.
+pub shareable extern service Dock {
+    fn regular_app(pid: i32, mut bundle: [u8], mut bundle_length: u64, mut name: [u8], mut name_length: u64, mut launched: f64) -> i32 = "manette_regular_app"
+    fn wake() = "manette_wake"
+}
+
+/// The rest of it, for the main thread.
+pub extern service AppKit {
+    fn quit_app(pid: i32, force: i32) -> i32 = "manette_quit_app"
+    fn dark() -> i32 = "manette_dark"
+    fn window_buttons(mut right: f64, mut middle: f64) -> i32 = "manette_window_buttons"
+    fn picture_with_buttons(path: [u8]) -> i32 = "manette_picture_with_buttons"
+    fn double_click() -> f64 = "manette_double_click"
+    fn watch() -> i32 = "manette_watch"
+    fn seen() -> i32 = "manette_seen"
+    fn keep_still(width: f64, mut left: f64, mut top: f64, mut height: f64) -> i32 = "manette_keep_still"
+    fn take_shortcut() -> i32 = "manette_take_shortcut"
+    fn close_hides() -> i32 = "manette_close_hides"
+    fn opens_at_login() -> i32 = "manette_opens_at_login"
+    fn open_at_login(open: i32) -> i32 = "manette_open_at_login"
+    fn open_page(address: [u8]) -> i32 = "manette_open_page"
+}
+
+/// An app with a place in the Dock: one the user opened and can quit.
+pub struct RunningApp {
+    pid: i32
+    /// The bundle's path, `/Applications/Google Chrome.app`.
+    bundle: str
+    name: str
+}
+
+/// What a process was found to be: an application or not, one with a place in the Dock or not, and
+/// for that last one when it was launched.
+priv struct Found {
+    application: bool = false
+    regular: bool = false
+    /// Seconds since 2001.
+    launched: f64 = 0.0
+    bundle: str = ""
+    name: str = ""
+}
+
+/// What each process was found to be, by pid. AppKit's list of the applications
+/// (`runningApplications`) is of objects made anew each time, and each one asked anything, its pid
+/// too, costs a message to LaunchServices and its answer: a hundred of them every two seconds.
+/// Whether a pid is an application's costs less, but asked of every process it was the half of a
+/// reading: an application is asked once, and another process again only when it ran, as it becomes
+/// one by speaking to AppKit. Forgotten now and then, as an app may change its policy (a menu bar
+/// app opening a window).
+pub struct Apps {
+    priv known: Map<i32, Found>
+    /// The monotonic clock when the applications were last forgotten, in nanoseconds.
+    since: Option<u64> = .None
+}
+
+pub fn Apps.new() -> Apps {
+    Apps { known: [] }
+}
+
+priv const FORGET_NS: u64 = 30_000_000_000
+
+/// An app's line, to sort them.
+priv struct Launched {
+    at: f64
+    app: RunningApp
+}
+
+/// The apps in the Dock among these processes, the first launched first. Given every reading, each
+/// one being told what ran since the one before.
+pub fn Apps.regular(mut a: Apps, procs: Vec<Proc>) -> Vec<RunningApp> needs { Dock, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let since = a.since ?? now
+    if a.since.is_none() || now.saturating_sub(since) > FORGET_NS {
+        a.known.clear()
+        a.since = .Some(now)
+    }
+    let seen: Map<i32, Found> = Map.with_capacity(procs.len())
+    let apps: Vec<Launched> = []
+    for proc in procs {
+        if proc.short_lived {
+            continue
+        }
+        let pid = proc.pid
+        let found = found_again(a.known.remove(pid), proc.ran) ?? asked(pid)
+        if found.regular {
+            apps.push(Launched { at: found.launched, app: RunningApp { pid, bundle: found.bundle.clone(), name: found.name.clone() } })
+        }
+        seen.insert(pid, found)
+    }
+    a.known = seen
+    // An app opened twice keeps its two lines apart, whatever the order of the processes.
+    apps.sort_by { x, y => by_launch(x, y) }
+    let regular: Vec<RunningApp> = Vec.with_capacity(apps.len())
+    for line in move apps {
+        regular.push(line.app)
+    }
+    regular
+}
+
+priv fn by_launch(x: Launched, y: Launched) -> Ordering {
+    if x.at < y.at {
+        return .Less
+    }
+    if x.at > y.at {
+        return .Greater
+    }
+    x.app.pid.cmp(y.app.pid)
+}
+
+/// What a process was found to be, while that still holds.
+priv fn found_again(move was: Option<Found>, ran: bool) -> Option<Found> {
+    let found = was?
+    if found.application || !ran { .Some(found) } else { .None }
+}
+
+/// What AppKit says of a process.
+priv fn asked(pid: i32) -> Found needs { Dock } {
+    let bundle: [u8; 4096] = [0; 4096]
+    let bundle_length: u64 = 0
+    let name: [u8; 1024] = [0; 1024]
+    let name_length: u64 = 0
+    let launched: f64 = 0.0
+    let what = Dock.regular_app(pid, mut bundle, mut bundle_length, mut name, mut name_length, mut launched)
+    if what < 0 {
+        return Found {}
+    }
+    if what == 0 {
+        return Found { application: true }
+    }
+    let path = std.text.from_utf8_lossy(bundle[0..bundle_length])
+    let shown = if name_length > 0 { std.text.from_utf8_lossy(name[0..name_length]) } else { bundle_name(path) }
+    Found { application: true, regular: true, launched, bundle: path, name: shown }
+}
+
+/// `Google Chrome` for `/Applications/Google Chrome.app`.
+pub fn bundle_name(bundle: str) -> str {
+    let trimmed = bundle.trim_matches("/")
+    let file = name_of(trimmed)
+    file.strip_suffix(".app") ?? file
+}
+
+/// Asks an app to quit, as the Dock's Quit does: it may ask to save first. `force`: at once, as
+/// Force Quit does. A process that is no app is asked to stop, or stopped at once.
+pub fn quit_app(pid: i32, force: bool) -> bool needs { AppKit, std.sys.Process } {
+    let sent = AppKit.quit_app(pid, if force { 1 } else { 0 })
+    if sent < 0 {
+        return end_process(pid, force)
+    }
+    sent == 1
+}
+
+priv const SIGKILL: i32 = 9
+priv const SIGTERM: i32 = 15
+
+/// Ends a process that is not an app: asked to stop, or stopped at once with `force`. One process
+/// only: to `kill`, 0 and below are whole groups of them, this app's own first.
+pub fn end_process(pid: i32, force: bool) -> bool needs { std.sys.Process } {
+    if pid <= 0 {
+        return false
+    }
+    try {
+        std.sys.Process.kill(pid.to_u64(), if force { SIGKILL } else { SIGTERM })?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+test "names a bundle" {
+    assert bundle_name("/Applications/Google Chrome.app") == "Google Chrome"
+    assert bundle_name("/Applications/Safari.app/") == "Safari"
+}
+
+test "this test is no app in the Dock, and the Finder is one" {
+    provide { Dock, Kernel, std.sys.Clock.Live } {
+        let apps = Apps.new()
+        let listing: Vec<u8> = []
+        let procs: Vec<Proc> = [Proc { pid: process.pid, ppid: process.ppid, name: process.name } for process in processes(mut listing)]
+        let regular = apps.regular(procs)
+        let finder = false
+        for app in regular {
+            assert app.pid != Kernel.getpid()
+            if app.bundle == "/System/Library/CoreServices/Finder.app" && app.name == "Finder" {
+                finder = true
+            }
+        }
+        assert finder
+        // Asked again of those that ran, or of none: the same apps.
+        for proc in mut procs {
+            proc.ran = proc.pid % 2 == 0
+        }
+        let again = apps.regular(procs)
+        assert [app.pid for app in again] == [app.pid for app in regular]
+    }
+}
+
+test "a process that did not run is not asked again, nor an application" {
+    assert found_again(.None, false) is .None
+    assert found_again(.Some(Found {}), true) is .None
+    assert found_again(.Some(Found {}), false) is .Some(_)
+    assert found_again(.Some(Found { application: true }), true) is .Some(_)
+}

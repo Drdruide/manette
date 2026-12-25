@@ -1,0 +1,558 @@
+/// Manette's window: a sidebar with the Mac's load, and beside it one of two tabs, the apps with what
+/// each uses, or the last minute of the whole Mac.
+namespace manette
+
+pub const WIDTH: f32 = 880.0
+pub const HEIGHT: f32 = 564.0
+priv const LOWEST: f32 = 440.0
+
+/// What the window is, and what wakes it.
+pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    // A window with a toolbar: macOS gives it a taller title bar, its three buttons in the middle
+    // of it. Manette draws under it: the sidebar where the buttons are, the tab's name beside.
+    let kind = ui.app.WindowKind.Standard { initial_size: ui.app.Size { w: s.width, h: s.height }, min: .Some(ui.app.Size { w: WIDTH, h: LOWEST }), toolbar: .Unified {} }
+    sh.window_with(ui.app.MAIN, "Manette", ui.app.WindowSpec { kind, theme: if s.dark { .Dark } else { .Light } })
+    sh.on_change { info => Msg.Changed { width: info.w, height: info.h } }
+    if s.watch >= 0 {
+        sh.fd(s.watch, .Woken)
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let st = styles_of(mut v, look_of(s.dark))
+    let ground = v.style(ui.Style { bg: .Some(st.look.window) })
+    let room = s.width - SIDEBAR
+    v.stack("window", ui.Box { h: .Fill, style: ground }) { mut v =>
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Find)
+        v.row("panes", ui.Box { h: .Fill }) { mut v =>
+            sidebar(mut v, s, st)
+            v.rect("beside the sidebar", ui.Box { w: .Fixed(1.0), h: .Fill, style: st.rule })
+            v.col("pane", ui.Box { h: .Fill }) { mut v =>
+                match s.tab {
+                    .Apps => apps_tab(mut v, s, room, st)
+                    .Performance => performance_tab(mut v, s, room, st)
+                }
+            }
+        }
+        card(mut v, s, st)
+    }
+}
+
+/// Where the search field is in the window.
+pub fn search_field() -> ui.Id {
+    ui.Id.root().child("window").child("panes").child("pane").child("toolbar").child("search").child("field")
+}
+
+/// The title bar is as tall as it takes for its middle to be the middle of the window's buttons.
+pub fn toolbar_height(buttons: Buttons) -> f32 {
+    if buttons.shown { std.num.max(buttons.middle * 2.0, CONTROL) } else { TOOLBAR }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, orders: std.sync.Channel<Order>, readings: std.sync.Channel<Shown>) needs { AppKit, std.sys.Clock, std.sys.Process } {
+    match move msg {
+        .Sort(by) => s.sort = by
+        .Changed { width, height } => {
+            s.width = width
+            s.height = height
+            let _moved = s.find_buttons()
+        }
+        .Woken => {
+            s.look(AppKit.seen() == 1 || !s.follows, orders)
+            s.dark = s.forced ?? (AppKit.dark() == 1)
+            while readings.try_recv() is .Ok(reading) {
+                s.show(move reading)
+            }
+        }
+        .Show(tab) => s.go(tab)
+        .Click(line) => s.click(move line, std.sys.Clock.now())
+        .Toggle(key) => s.toggle(key)
+        .End { pid, app } => s.end(pid, app)
+        .Search(typed) => s.search(move typed)
+        .Find => {
+            s.go(.Apps)
+            cmds.focus(search_field())
+        }
+        .Explain(info) => s.info = .Some(info)
+        .CloseCard => s.info = .None
+        .LearnMore(name) => {
+            s.info = .None
+            let _opened = AppKit.open_page(std.bytes.of_str(page_of(name)))
+        }
+        .AtLogin(open) => s.at_login = AppKit.open_at_login(if open { 1 } else { 0 }) == 1
+    }
+}
+
+priv fn a_line(key: str, name: str, kind: Kind, pids: Vec<i32>, own: bool) -> Group {
+    let line = Group { key: key.clone(), name: name.clone(), kind, procs: [] }
+    for pid in pids {
+        if line.pid is .None && kind != .Background {
+            line.pid = .Some(pid)
+        }
+        line.procs.push(Proc { pid, ppid: 1, name: if line.procs.is_empty() { name.clone() } else { "${name} Helper" }, memory: 100, own })
+    }
+    line
+}
+
+/// A window on two apps (the Finder with a helper, Notes alone), the kernel, a process of macOS
+/// that is the user's, and two background processes.
+priv fn a_window() -> State {
+    let grouped = Grouped {
+        apps: [a_line("/System/Library/CoreServices/Finder.app", "Finder", .App, [10, 11], true), a_line("/Applications/Notes.app", "Notes", .App, [20], true)]
+        system: [a_line("pid:0", "kernel_task", .System, [KERNEL_PID], false), a_line("pid:40", "mdworker", .System, [40], true)]
+        background: a_line("background", "", .Background, [50, 51], false)
+    }
+    State.of(move grouped, Host { cores: 8, memory_total: 16_000_000_000 })
+}
+
+priv fn finder() -> Line {
+    .Group { key: "/System/Library/CoreServices/Finder.app" }
+}
+
+test "a click selects a line, and a second one right after opens it" {
+    let s = a_window()
+    s.click(finder(), 1_000_000_000)
+    assert s.selected == .Some(finder())
+    assert !s.expanded.contains_str("/System/Library/CoreServices/Finder.app")
+    // Within the double click's time: the line opens on its processes.
+    s.click(finder(), 1_200_000_000)
+    assert s.expanded.contains_str("/System/Library/CoreServices/Finder.app")
+    // Later, a click alone leaves it open.
+    s.click(finder(), 9_000_000_000)
+    assert s.expanded.contains_str("/System/Library/CoreServices/Finder.app")
+    // Two clicks on two lines are no double click.
+    s.click(.Group { key: "background" }, 20_000_000_000)
+    s.click(finder(), 20_100_000_000)
+    assert s.expanded.contains_str("/System/Library/CoreServices/Finder.app")
+    assert !s.expanded.contains_str("background")
+    // A line alone has nothing to open.
+    s.click(.Group { key: "/Applications/Notes.app" }, 30_000_000_000)
+    s.click(.Group { key: "/Applications/Notes.app" }, 30_100_000_000)
+    assert !s.expanded.contains_str("/Applications/Notes.app")
+}
+
+test "the foot says what End Task ends" {
+    let s = a_window()
+    let nothing = s.foot()
+    assert nothing.said == "Select an app to end it." && nothing.end is .None && nothing.details is .None
+
+    s.selected = .Some(finder())
+    let app = s.foot()
+    assert app.said == "Finder and 1 helper process"
+    assert app.end == .Some(Ending { pid: 10, app: true })
+    assert app.details == .Some("/System/Library/CoreServices/Finder.app") && !app.open && !app.forced
+    s.toggle("/System/Library/CoreServices/Finder.app")
+    assert s.foot().open
+
+    s.selected = .Some(.Group { key: "/Applications/Notes.app" })
+    let alone = s.foot()
+    assert alone.said == "Notes" && alone.end == .Some(Ending { pid: 20, app: true }) && alone.details is .None
+
+    // One process of an app: ended alone, and not as an app.
+    s.selected = .Some(.Process { pid: 11 })
+    let helper = s.foot()
+    assert helper.said == "Finder Helper" && helper.end == .Some(Ending { pid: 11, app: false })
+
+    s.selected = .Some(.Group { key: "pid:0" })
+    let kernel = s.foot()
+    assert kernel.said == "kernel_task is part of macOS and can't be ended." && kernel.end is .None
+
+    s.selected = .Some(.Group { key: "pid:40" })
+    assert s.foot().end == .Some(Ending { pid: 40, app: false })
+
+    s.selected = .Some(.Group { key: "background" })
+    let background = s.foot()
+    assert background.said == "2 background processes. Open the line to end one." && background.end is .None
+    assert background.details == .Some("background")
+    // A background process is macOS's, or another user's.
+    s.selected = .Some(.Process { pid: 50 })
+    assert s.foot().end is .None
+
+    // A line gone since it was selected.
+    s.selected = .Some(.Process { pid: 999 })
+    assert s.foot().said == "Select an app to end it."
+}
+
+test "what was asked to end is made to, the second time" {
+    let s = a_window()
+    s.selected = .Some(finder())
+    assert !s.foot().forced
+    s.asked.push(Asked { pid: 10, at: 0 })
+    assert s.foot().forced
+    s.selected = .Some(.Group { key: "/Applications/Notes.app" })
+    assert !s.foot().forced
+}
+
+test "the search finds a line by its name or by one of its processes" {
+    let s = a_window()
+    s.search("  HELP ")
+    assert s.typed == "  HELP " && s.query == "help"
+    // The Finder's helper is called Finder Helper; Notes has none.
+    assert matching(s.grouped.apps, .Cpu, s.query) == [0]
+    s.search("notes")
+    assert matching(s.grouped.apps, .Cpu, s.query) == [1]
+    s.search("")
+    assert matching(s.grouped.apps, .Cpu, s.query).len() == 2
+    assert !matches(s.grouped.background, "finder")
+}
+
+test "the sentence offers to quit the app that slows the Mac down" {
+    let s = a_window()
+    assert sentence(s).fine && sentence(s).quit is .None
+    s.grouped.apps[1].cpu = 0.4
+    let said = sentence(s)
+    assert said.said == "Notes is slowing your Mac down." && said.more == "It keeps 40.0% of the processor busy."
+    assert said.quit == .Some((20, "Notes"))
+    // A process of macOS keeps the Mac busy: nothing to quit.
+    s.grouped.system[1].cpu = 0.6
+    let busy = sentence(s)
+    assert busy.said == "mdworker is keeping your Mac busy." && busy.quit is .None
+    // Nothing to blame alone, and yet the processor is full.
+    s.grouped.system[1].cpu = 0.1
+    s.grouped.apps[1].cpu = 0.2
+    s.host.cpu = 0.9
+    let full = sentence(s)
+    assert full.said == "Your Mac is busy." && full.more == "Notes uses the most: 20.0% of the processor." && full.quit is .None
+    // macOS runs short of memory: the app that holds the most of it.
+    s.host.pressure = .Warning
+    s.grouped.apps[0].memory = 3_000_000_000
+    let short = sentence(s)
+    assert short.said == "Finder is slowing your Mac down." && short.quit == .Some((10, "Finder"))
+}
+
+/// A window whose clicks are seen: what End Task asked for is kept, and nothing is ended.
+priv struct Seen {
+    state: State
+    ended: Vec<Ending> = []
+    /// The page of the site it opened.
+    page: str = ""
+    /// The time of the next click: a second apart, so that none is a double click.
+    now: u64 = 1_000_000_000
+}
+
+priv fn draw_seen(seen: Seen, mut v: ui.View<Msg>) {
+    draw(seen.state, mut v)
+}
+
+priv fn on_seen(mut seen: Seen, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Click(line) => {
+            seen.state.click(move line, seen.now)
+            seen.now += 1_000_000_000
+        }
+        .Toggle(key) => seen.state.toggle(key)
+        .End { pid, app } => seen.ended.push(Ending { pid, app })
+        .Sort(by) => seen.state.sort = by
+        .Search(typed) => seen.state.search(move typed)
+        .Show(tab) => seen.state.go(tab)
+        .Find => {
+            seen.state.go(.Apps)
+            cmds.focus(search_field())
+        }
+        .Explain(info) => seen.state.info = .Some(info)
+        .CloseCard => seen.state.info = .None
+        .LearnMore(name) => seen.page = page_of(name)
+        .AtLogin(open) => seen.state.at_login = open
+        .Changed { .. } => {}
+        .Woken => {}
+    }
+    cmds
+}
+
+priv fn click_middle(mut w: ui.Scene<Msg>, mut seen: Seen, mut sh: ui.FakeShell, id: ui.Id) -> bool {
+    let .Some(at) = w.rect_of(id) else {
+        return false
+    }
+    let x = at.x + at.w * 0.5
+    let y = at.y + at.h * 0.5
+    w.input_with(mut seen, .Move { x, y }, draw_seen, on_seen)
+    w.input_with(mut seen, .Down { x, y }, draw_seen, on_seen)
+    w.input_with(mut seen, .Up { x, y }, draw_seen, on_seen)
+    w.invalidate()
+    let _frame = w.step_with(seen, mut sh, ui.OutlineText {}, draw_seen)
+    true
+}
+
+test "clicks in the window select, open and ask to end" {
+    let seen = Seen { state: a_window() }
+    let w = ui.Scene.open<Msg>(4096, WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _frame = w.step_with(seen, mut sh, ui.OutlineText {}, draw_seen)
+
+    let window = ui.Id.root().child("window").child("panes").child("pane")
+    let lines = window.child("lines")
+    let finder_line = lines.child("app").index(0).child("line")
+    let end = window.child("foot").child("end")
+
+    // Nothing selected: End Task takes no click.
+    assert click_middle(mut w, mut seen, mut sh, end)
+    assert seen.ended.is_empty()
+
+    // A click on the Finder's line selects it; its processes stay closed.
+    assert click_middle(mut w, mut seen, mut sh, finder_line.child("cpu"))
+    assert seen.state.selected == .Some(finder())
+    assert w.rect_of(lines.child("app").index(0).child("process 11")) is .None
+
+    // A click on its chevron opens it, and selects nothing else.
+    assert click_middle(mut w, mut seen, mut sh, finder_line.child("name").child("chevron"))
+    assert seen.state.expanded.contains_str("/System/Library/CoreServices/Finder.app")
+    assert seen.state.selected == .Some(finder())
+    assert w.rect_of(lines.child("app").index(0).child("process 11")) is .Some(_)
+
+    // End Task asks to quit the app, as an app.
+    assert click_middle(mut w, mut seen, mut sh, end)
+    assert seen.ended.len() == 1 && seen.ended[0] == Ending { pid: 10, app: true }
+
+    // A click on its helper selects that process: End Task ends it alone.
+    assert click_middle(mut w, mut seen, mut sh, lines.child("app").index(0).child("process 11"))
+    assert seen.state.selected == .Some(.Process { pid: 11 })
+    assert click_middle(mut w, mut seen, mut sh, end)
+    assert seen.ended.len() == 2 && seen.ended[1] == Ending { pid: 11, app: false }
+
+    // Details closes the line selected; the kernel's line takes no End Task.
+    assert click_middle(mut w, mut seen, mut sh, finder_line.child("cpu"))
+    assert click_middle(mut w, mut seen, mut sh, window.child("foot").child("details"))
+    assert !seen.state.expanded.contains_str("/System/Library/CoreServices/Finder.app")
+    assert click_middle(mut w, mut seen, mut sh, lines.child("system").index(0).child("line").child("cpu"))
+    assert seen.state.selected == .Some(.Group { key: "pid:0" })
+    assert click_middle(mut w, mut seen, mut sh, end)
+    assert seen.ended.len() == 2
+
+    // The head of a column sorts by it.
+    assert click_middle(mut w, mut seen, mut sh, window.child("head").child("memory"))
+    assert seen.state.sort == .Memory
+}
+
+test "typing in the search field leaves the lines it finds" {
+    let seen = Seen { state: a_window() }
+    let w = ui.Scene.open<Msg>(4096, WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _frame = w.step_with(seen, mut sh, ui.OutlineText {}, draw_seen)
+    let window = ui.Id.root().child("window").child("panes").child("pane")
+    let apps = window.child("lines").child("app")
+    assert w.rect_of(apps.index(1).child("line")) is .Some(_)
+
+    // A click in the field, then what is typed.
+    assert click_middle(mut w, mut seen, mut sh, window.child("toolbar").child("search").child("field"))
+    w.input_with(mut seen, .Commit { text: "Help" }, draw_seen, on_seen)
+    assert seen.state.typed == "Help" && seen.state.query == "help"
+    w.invalidate()
+    let _found = w.step_with(seen, mut sh, ui.OutlineText {}, draw_seen)
+    // The Finder has a process called Finder Helper: its line stays, open on it. Notes has none.
+    assert w.rect_of(apps.index(0).child("line")) is .Some(_)
+    assert w.rect_of(apps.index(0).child("process 11")) is .Some(_)
+    assert w.rect_of(apps.index(1).child("line")) is .None
+
+    // Nothing is called that: the window says so.
+    w.input_with(mut seen, .Commit { text: "zzz" }, draw_seen, on_seen)
+    assert seen.state.query == "helpzzz"
+    w.invalidate()
+    let _none = w.step_with(seen, mut sh, ui.OutlineText {}, draw_seen)
+    assert w.rect_of(window.child("lines").child("nothing")) is .Some(_)
+    assert w.rect_of(apps.index(0).child("line")) is .None
+}
+
+priv fn press(mut w: ui.Scene<Msg>, mut seen: Seen, mut sh: ui.FakeShell, key: ui.KeyIn, mods: ui.Mods) {
+    w.input_with(mut seen, .Key { key, mods }, draw_seen, on_seen)
+    w.invalidate()
+    let _frame = w.step_with(seen, mut sh, ui.OutlineText {}, draw_seen)
+}
+
+test "the tabs change the pane, and Command-F goes to the search field from either" {
+    let seen = Seen { state: a_window() }
+    let w = ui.Scene.open<Msg>(4096, WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _frame = w.step_with(seen, mut sh, ui.OutlineText {}, draw_seen)
+    let panes = ui.Id.root().child("window").child("panes")
+    let pane = panes.child("pane")
+
+    assert click_middle(mut w, mut seen, mut sh, panes.child("sidebar").child("performance"))
+    assert seen.state.tab == .Performance
+    assert w.rect_of(pane.child("lines")) is .None && w.rect_of(pane.child("second row").child("gpu").child("minute").child("graph")) is .Some(_)
+
+    press(mut w, mut seen, mut sh, .Char { ch: 'f' }, ui.Mods { cmd: true })
+    assert seen.state.tab == .Apps && w.focused() == search_field()
+    w.input_with(mut seen, .Commit { text: "notes" }, draw_seen, on_seen)
+    assert seen.state.query == "notes"
+
+    // On the Apps tab already: the field takes the keyboard back from a line clicked.
+    assert click_middle(mut w, mut seen, mut sh, pane.child("lines").child("app").index(1).child("line").child("cpu"))
+    press(mut w, mut seen, mut sh, .Char { ch: 'f' }, ui.Mods { cmd: true })
+    assert w.focused() == search_field()
+}
+
+test "the info button opens the card of its line, and a click or Escape closes it" {
+    let seen = Seen { state: a_window() }
+    let w = ui.Scene.open<Msg>(4096, WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _frame = w.step_with(seen, mut sh, ui.OutlineText {}, draw_seen)
+    let window = ui.Id.root().child("window")
+    let name = window.child("panes").child("pane").child("lines").child("system").index(0).child("line").child("name")
+    let panel = window.child("card").child("place").child("panel")
+
+    assert click_middle(mut w, mut seen, mut sh, name.child("info"))
+    let .Some(info) = seen.state.info.clone() else {
+        assert false
+        return
+    }
+    let .Some(button) = w.rect_of(name.child("info")) else {
+        assert false
+        return
+    }
+    let .Some(card) = w.rect_of(panel) else {
+        assert false
+        return
+    }
+    assert info.key == "pid:0" && info.left == button.x && info.top == button.y
+    // The click is the button's: the line under it is not selected. The card is clear of the button.
+    assert seen.state.selected is .None
+    assert card.y >= button.bottom() || card.bottom() <= button.y
+
+    // A click on the card keeps it, one beside it closes it and reaches nothing under it.
+    assert click_middle(mut w, mut seen, mut sh, panel)
+    assert seen.state.info is .Some(_)
+    w.input_with(mut seen, .Down { x: 860.0, y: 300.0 }, draw_seen, on_seen)
+    w.input_with(mut seen, .Up { x: 860.0, y: 300.0 }, draw_seen, on_seen)
+    assert seen.state.info is .None && seen.state.selected is .None
+
+    seen.state.info = .Some(info)
+    w.invalidate()
+    let _open = w.step_with(seen, mut sh, ui.OutlineText {}, draw_seen)
+    assert click_middle(mut w, mut seen, mut sh, panel.child("verdict").child("learn more"))
+    assert seen.page == "https://manette.bensoussan-labs.com/process/kernel_task/"
+    press(mut w, mut seen, mut sh, .Escape, ui.Mods {})
+    assert seen.state.info is .None && w.rect_of(panel) is .None
+    // Notes is an app, and mdworker nobody's question: no button.
+    assert w.rect_of(window.child("panes").child("pane").child("lines").child("system").index(1).child("line").child("name").child("info")) is .None
+}
+
+test "the switch under the shortcut asks to open Manette at login, and is not there without it" {
+    let seen = Seen { state: a_window() }
+    seen.state.shortcut = true
+    let w = ui.Scene.open<Msg>(4096, WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _frame = w.step_with(seen, mut sh, ui.OutlineText {}, draw_seen)
+    let sidebar = ui.Id.root().child("window").child("panes").child("sidebar")
+    let switch = sidebar.child("shortcut").child("at login")
+    assert click_middle(mut w, mut seen, mut sh, switch)
+    assert seen.state.at_login
+    assert click_middle(mut w, mut seen, mut sh, switch)
+    assert !seen.state.at_login
+    // At the smallest size, it stands under the meters.
+    let .Some(meters) = w.rect_of(sidebar.child("meters")) else { assert false; return }
+    let .Some(shortcut) = w.rect_of(sidebar.child("shortcut")) else { assert false; return }
+    assert shortcut.y >= meters.y + meters.h && shortcut.y + shortcut.h <= HEIGHT
+    // Another app holds the shortcut: Manette promises nothing.
+    seen.state.shortcut = false
+    w.invalidate()
+    let _without = w.step_with(seen, mut sh, ui.OutlineText {}, draw_seen)
+    assert w.rect_of(sidebar.child("shortcut")) is .None
+}
+
+test "at the smallest size, a card at the foot of the lines opens above its button, in the window" {
+    let seen = Seen { state: a_window() }
+    seen.state.info = .Some(Info { key: "pid:0", left: 860.0, top: 360.0, bottom: 380.0 })
+    seen.state.height = LOWEST
+    let w = ui.Scene.open<Msg>(4096, WIDTH, LOWEST)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _frame = w.step_with(seen, mut sh, ui.OutlineText {}, draw_seen)
+    let .Some(card) = w.rect_of(ui.Id.root().child("window").child("card").child("place").child("panel")) else {
+        assert false
+        return
+    }
+    assert card.bottom() <= 360.0 && card.y >= 0.0
+    assert card.x >= 0.0 && card.right() <= WIDTH
+}
+
+test "the titles stand clear of the window's buttons, and the graphs of everything" {
+    let seen = Seen { state: a_window() }
+    // As measured on macOS 26, and a full minute of readings.
+    seen.state.buttons = Buttons { shown: true, right: 79.0, middle: 26.0 }
+    for at in 0..HISTORY {
+        seen.state.history.push(Host { cpu: at.to_f64() / 30.0, net_in: at.to_f64() })
+    }
+    let pane = ui.Id.root().child("window").child("panes").child("pane")
+    for tab in [Tab.Apps, Tab.Performance] {
+        seen.state.tab = tab
+        for height in [LOWEST, HEIGHT, 1200.0] {
+            seen.state.height = height
+            let w = ui.Scene.open<Msg>(4096, WIDTH, height)
+            let sh = ui.FakeShell {}
+            w.prefer(.Instant)
+            let _frame = w.step_with(seen, mut sh, ui.OutlineText {}, draw_seen)
+            // Reading the view's size would keep the window from being laid out as it is resized.
+            assert !w.reads_viewport()
+            let .Some(title) = w.rect_of(pane.child("toolbar").child("title")) else {
+                assert false
+                return
+            }
+            assert title.x > seen.state.buttons.right
+            // Their middle on the buttons' line.
+            assert title.y + title.h / 2.0 > 25.0 && title.y + title.h / 2.0 < 27.0
+            if tab == .Performance {
+                let .Some(note) = w.rect_of(pane.child("second row").child("gpu").child("note")) else {
+                    assert false
+                    return
+                }
+                let .Some(graph) = w.rect_of(pane.child("second row").child("gpu").child("minute").child("graph")) else {
+                    assert false
+                    return
+                }
+                assert graph.h > 30.0 && graph.bottom() <= note.y && note.bottom() <= height - INSET + 0.5
+                assert w.slab.v.decl.canvases.len() == 6
+                for canvas in w.slab.v.decl.canvases {
+                    assert canvas.dropped == 0 && canvas.to - canvas.from == (HISTORY - 1).to_u32()
+                }
+            }
+        }
+    }
+}
+
+test "a name too long for its place ends in an ellipsis" {
+    let seen = Seen { state: a_window() }
+    seen.state.grouped.apps[1].name = "An application whose name runs far longer than its column"
+    let w = ui.Scene.open<Msg>(4096, WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _frame = w.step_with(seen, mut sh, ui.OutlineText {}, draw_seen)
+    let line = ui.Id.root().child("window").child("panes").child("pane").child("lines").child("app").index(1).child("line")
+    let .Some(name) = w.rect_of(line.child("name").child("name").child("text")) else {
+        assert false
+        return
+    }
+    let .Some(first) = w.rect_of(line.child("cpu")) else {
+        assert false
+        return
+    }
+    // Cut between two words, it may stop a little before its end.
+    assert name.right() <= first.x && name.right() > first.x - 40.0
+    assert shortened("Déjà vu", 4) == "Déj…" && shortened("One two", 4) == "One…"
+}
+
+test "nothing is asked for while the window cannot be seen" {
+    let orders = std.sync.Channel.unbounded<Order>()
+    let s = State.of(Grouped.new(), Host {})
+    assert !s.has_read() && sentence(s).said == "Looking at what your Mac is doing…"
+    // Covered, twice said: one pause. Back: readings again.
+    s.look(false, orders)
+    s.look(false, orders)
+    assert !s.seen
+    s.look(true, orders)
+    assert s.seen
+    orders.close()
+    assert orders.into_vec() == [Order.Pause, Order.Watch]
+}
+
+test "the graphs start again after a long pause" {
+    let s = a_window()
+    s.show(Shown { grouped: Grouped.new(), host: Host { cores: 8, cpu: 0.1 }, at: 100_000_000_000 })
+    s.show(Shown { grouped: Grouped.new(), host: Host { cores: 8, cpu: 0.2 }, at: 102_000_000_000 })
+    assert s.has_read() && s.history.cpu.len() == 2
+    s.show(Shown { grouped: Grouped.new(), host: Host { cores: 8, cpu: 0.3 }, at: 109_000_000_000 })
+    assert s.history.cpu.len() == 1
+}

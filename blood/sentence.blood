@@ -1,0 +1,91 @@
+/// The sentence above both tabs: why the Mac is slow, and the one thing to do about it.
+namespace manette
+
+/// An app keeping this share of the processor busy, or holding this share of the memory, is what
+/// slows the Mac down.
+priv const HEAVY_CPU: f64 = 0.25
+priv const HEAVY_MEMORY: f64 = 0.30
+/// The processor this busy, with nothing to blame alone.
+priv const BUSY: f64 = 0.85
+
+/// What slows the Mac down, in a sentence and what follows it.
+pub struct Said {
+    fine: bool
+    said: str
+    more: str
+    /// The app to quit about it: its process and its name.
+    quit: Option<(i32, str)> = .None
+}
+
+/// What quitting this line quits: an app with a process of its own.
+priv fn quit_of(line: Group) -> Option<(i32, str)> {
+    if line.kind != .App {
+        return .None
+    }
+    let pid = line.pid?
+    .Some((pid, line.name.clone()))
+}
+
+/// One sentence: what slows the Mac down, and the one thing to do about it.
+pub fn sentence(s: State) -> Said {
+    if !s.has_read() {
+        return Said { fine: false, said: "Looking at what your Mac is doing…", more: "" }
+    }
+    let total = std.num.max(s.host.memory_total, 1).to_f64()
+    // What keeps the processor busiest: an app, or a process of macOS, which cannot be quit.
+    let busiest: Option<view Group> = .None
+    let biggest: Option<view Group> = .None
+    for line in s.grouped.apps {
+        if busiest is .Some(most) && most.cpu >= line.cpu {
+        } else {
+            busiest = .Some(line)
+        }
+        if biggest is .Some(most) && most.memory >= line.memory {
+        } else {
+            biggest = .Some(line)
+        }
+    }
+    for line in s.grouped.system {
+        if busiest is .Some(most) && most.cpu >= line.cpu {
+        } else {
+            busiest = .Some(line)
+        }
+    }
+    if busiest is .Some(heavy) && heavy.cpu >= HEAVY_CPU {
+        let more = "It keeps ${percent(heavy.cpu)} of the processor busy."
+        if heavy.kind == .App {
+            return Said { fine: false, said: "${heavy.name} is slowing your Mac down.", more, quit: quit_of(heavy) }
+        }
+        return Said { fine: false, said: "${heavy.name} is keeping your Mac busy.", more }
+    }
+    if biggest is .Some(app) && (app.memory.to_f64() >= HEAVY_MEMORY * total || s.host.pressure != .Normal) {
+        return Said { fine: false, said: "${app.name} is slowing your Mac down.", more: "It uses ${bytes(app.memory)} of memory.", quit: quit_of(app) }
+    }
+    if busiest is .Some(most) && s.host.cpu >= BUSY {
+        return Said { fine: false, said: "Your Mac is busy.", more: "${most.name} uses the most: ${percent(most.cpu)} of the processor." }
+    }
+    Said { fine: true, said: "Your Mac is running fine.", more: "Nothing is slowing it down." }
+}
+
+/// `room`: how wide the line is.
+priv fn status(mut v: ui.View<Msg>, s: State, room: f32, st: Styles) {
+    let said = sentence(s)
+    let left = room - 2.0 * INSET - 16.0 - S3
+    if said.quit is .Some((_pid, name)) {
+        left -= v.measure_text("Quit ${name}", medium_font()) + 2.0 * S3 + S3
+    }
+    let short = fit(mut v, said.said, semibold_font(), left)
+    let more = fit(mut v, said.more, body_font(), left - v.measure_text(short, semibold_font()) - S1)
+    v.row("status", ui.Box { h: .Fixed(STATUS), align: .Center, gap: S3, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+        let glyph = if said.fine { "checkmark.circle" } else if !s.has_read() { "waveform.path.ecg" } else { "exclamationmark.circle" }
+        let tint = if said.fine { st.look.good } else if !s.has_read() { st.look.muted } else { st.look.ink }
+        v.icon("glyph", glyph, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { tint: .Color(tint) })
+        v.row("sentence", ui.Box { h: .Fill, align: .Center, gap: S1, style: st.cut }) { mut v =>
+            v.text("said", short, st.semibold)
+            v.text("more", more, st.muted)
+        }
+        if said.quit is .Some((pid, name)) {
+            button(mut v, "quit", "Quit ${name}", false, .Some(Msg.End { pid, app: true }), st)
+        }
+    }
+}

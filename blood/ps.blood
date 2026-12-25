@@ -1,0 +1,84 @@
+/// `ps`, which runs as root: asked for the processes whose ledgers macOS keeps from this app.
+namespace manette
+
+/// A line of `ps`.
+@derive(Copy)
+pub struct Row {
+    pid: i32
+    rss_kb: u64
+    cpu_ns: u64
+}
+
+pub fn ps(pids: Vec<i32>) -> Vec<Row> needs { std.sys.Process } {
+    let list = ""
+    for pid in pids {
+        if !list.is_empty() {
+            list.push(",")
+        }
+        list.push_i64(pid.to_i64())
+    }
+    let command = std.sys.command("/bin/ps")
+    std.sys.arg(mut command, "-o")
+    std.sys.arg(mut command, "pid=,rss=,time=")
+    std.sys.arg(mut command, "-p")
+    std.sys.arg(mut command, list)
+    let output = try { std.sys.Process.run_status(command)? } catch {
+        std.sys.IoError { .. } => return []
+    }
+    let rows: Vec<Row> = []
+    for line in output.stdout.lines() {
+        if parse_row(line) is .Some(row) {
+            rows.push(row)
+        }
+    }
+    rows
+}
+
+pub fn row_of(rows: Vec<Row>, pid: i32) -> Option<Row> {
+    for row in rows {
+        if row.pid == pid {
+            return .Some(row)
+        }
+    }
+    .None
+}
+
+priv fn parse_row(line: str) -> Option<Row> {
+    let fields: Vec<str> = []
+    for field in line.split(" ") {
+        if !field.is_empty() {
+            fields.push(field.clone())
+        }
+    }
+    if fields.len() != 3 {
+        return .None
+    }
+    let pid = std.num.parse_i64(fields[0]) ?? return .None
+    let rss_kb = std.num.parse_u64(fields[1]) ?? return .None
+    let cpu_ns = parse_time(fields[2])?
+    .Some(Row { pid: pid.to_i32(), rss_kb, cpu_ns })
+}
+
+/// `ps`'s processor time: `MM:SS.cc`, minutes counting on past 60, or `HH:MM:SS`.
+priv fn parse_time(time: str) -> Option<u64> {
+    let seconds: f64 = 0.0
+    for part in time.split(":") {
+        let value = std.num.parse_f64(part) ?? return .None
+        seconds = seconds * 60.0 + value
+    }
+    .Some((seconds * 1_000_000_000.0).to_u64())
+}
+
+test "reads a line of ps" {
+    let .Some(row) = parse_row("  402  380128   12:03.51") else {
+        assert false
+        return
+    }
+    assert row.pid == 402 && row.rss_kb == 380128
+    assert row.cpu_ns == 723_510_000_000
+}
+
+test "reads long processor times" {
+    assert parse_time("1:02:03") == .Some(3723_000_000_000)
+    assert parse_time("113:53.93") == .Some(6833_930_000_000)
+}

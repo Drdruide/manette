@@ -1,0 +1,121 @@
+<main id="main" class="page">
+
+<section class="opening">
+<div class="lockup" role="img" aria-label="Manette"><svg viewBox="0 0 499 100" aria-hidden="true"><use href="#lockup"/></svg></div>
+<div class="lead">
+<h1>the <mark>task manager</mark> your Mac was missing.</h1>
+<p>see what is <mark>slowing it down</mark> and <mark>end it</mark> in one click. <br>every process <mark>explained</mark> in plain words.</p>
+</div>
+<div class="get" id="get">
+<div class="tabs" role="tablist" aria-label="How to get Manette">
+<button role="tab" id="tab-app" aria-controls="get-app" aria-selected="true">download</button>
+<button role="tab" id="tab-source" aria-controls="get-source" aria-selected="false" tabindex="-1">source</button>
+</div>
+<div role="tabpanel" id="get-app" aria-labelledby="tab-app">
+<a class="box" href="{{download}}"><span>Manette {{version}}<br><span class="quiet">{{requirements}}</span></span><span class="stamp">download</span></a>
+</div>
+<div role="tabpanel" id="get-source" aria-labelledby="tab-source" hidden>
+<div class="box"><code>git clone <b>{{repository}}</b>
+manette/scripts/build-blood-app.sh   <i># needs Blood</i></code><button class="copy" type="button">copy</button></div>
+</div>
+<p class="quiet links">free and open source. no account, no ads, no trial.</p>
+</div>
+</section>
+
+<section class="live" aria-label="Manette, live">
+<div class="caption">
+<p><span data-now>the app itself, on a Mac that does not exist.</span> <b data-next>quit what slows it down.</b></p>
+<div class="tabs">
+<button type="button" data-dark="true" aria-pressed="true">dark</button>
+<button type="button" data-dark="false" aria-pressed="false">light</button>
+<button type="button" class="again" data-again>again</button>
+</div>
+</div>
+<div class="mac-room">
+<div class="mac" data-window="{{code}}/manette.wasm">
+<div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
+<picture><source media="(max-width: 990px)" srcset="{{code}}/window-880.webp"><img src="{{code}}/window.webp" width="1200" height="756" fetchpriority="high" alt="Manette's window. Above the list: Video Editor is slowing your Mac down, it keeps half of the processor busy, and a button, Quit Video Editor. Below, one line for each app with its processor, memory, energy and network."></picture>
+<canvas aria-hidden="true"></canvas>
+<div data-controls role="group" aria-label="Manette's window"></div>
+</div>
+</div>
+<button type="button" class="stamp end-it" data-end disabled>quit Video Editor</button>
+</section>
+
+<section class="part">
+<header>
+<h2>every name explained</h2>
+<p>macOS runs hundreds of processes and introduces none of them. a click on <b>ⓘ</b> says what it does, whether to worry, and whether it can be ended.</p>
+<a class="more" href="/process/">all {{count}} of them</a>
+</header>
+<div>
+<div class="tabs names" role="tablist" aria-label="Processes">
+{{tabs}}</div>
+<div class="known">
+{{panels}}</div>
+</div>
+</section>
+
+<section class="part" data-seen>
+<header>
+<h2>light enough to leave open</h2>
+<p>a tool that watches the processor should not be what fills it. <b>one reading every two seconds, and none at all when its window is hidden.</b></p>
+</header>
+<div>
+<table class="bars">
+<caption class="unseen">Processor used, as a share of one core</caption>
+<thead><tr><th>processor, of one core</th><th class="bar"></th><th class="n">Manette</th><th>Activity Monitor</th></tr></thead>
+<tbody>
+{{bars}}</tbody>
+</table>
+<p class="note">{{method}}</p>
+</div>
+</section>
+
+<section class="part">
+<header>
+<h2>coming from Windows?</h2>
+<p>your fingers already know the way: <b>the same three keys</b> open it.</p>
+<a class="more" href="/task-manager-for-mac/">key by key</a>
+</header>
+<ul class="keys">
+<li class="head-row"><span>on Windows</span><span>on your Mac</span></li>
+<li><span class="was">Task Manager</span><span>Manette</span></li>
+<li><span class="was"><span class="combo"><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Esc</kbd></span></span><span><span class="combo"><kbd>control</kbd> <kbd>shift</kbd> <kbd>esc</kbd></span>, the same three keys, from any app</span></li>
+<li><span class="was">End task</span><span>End Task, the same button, in the same corner</span></li>
+<li><span class="was">the Performance tab</span><span>the Performance tab: processor, memory, energy, disk, network, graphics</span></li>
+<li><span class="was">“Not responding”</span><span><span class="combo"><kbd>option</kbd> <kbd>⌘</kbd> <kbd>esc</kbd></span>, macOS’s own list to force one to quit, for when nothing else answers</span></li>
+</ul>
+</section>
+
+<section class="part">
+<header>
+<h2>written in Blood</h2>
+<p>a native app, down to the last pixel, in <a href="https://blood-lang.org">Blood</a>. the window on this page is <b>the same code</b>, compiled to WebAssembly.</p>
+<a class="more out" href="{{repository}}">read all of it</a>
+</header>
+<div>
+<div class="tabs" role="tablist" aria-label="Code">
+<button role="tab" id="tab-window" aria-controls="code-window" aria-selected="true">the window</button>
+<button role="tab" id="tab-test" aria-controls="code-test" aria-selected="false" tabindex="-1">one of its tests</button>
+</div>
+<div role="tabpanel" id="code-window" aria-labelledby="tab-window" class="code" tabindex="0"><pre>{{window code}}</pre></div>
+<div role="tabpanel" id="code-test" aria-labelledby="tab-test" class="code" tabindex="0" hidden><pre>{{test code}}</pre></div>
+</div>
+</section>
+
+<section class="part">
+<header>
+<h2>questions</h2>
+</header>
+<div class="asked">
+<details name="asked" open><summary>is there a task manager on a Mac?</summary><p>macOS has two halves of one: the Force Quit window (option ⌘ esc), which lists your open apps and nothing about them, and Activity Monitor, which lists every process and leaves you to work out which one matters. Manette is one window with both: what each app uses, what is slowing your Mac down, and a button to end it.</p></details>
+<details name="asked"><summary>is it really free?</summary><p>Yes. There is nothing to buy, now or inside the app, and nothing to sign up for. The code is on GitHub: read it, build it, change it.</p></details>
+<details name="asked"><summary>what does it send about my Mac?</summary><p>Nothing. Manette has no code to connect to the internet: what it reads stays in its window.</p></details>
+<details name="asked"><summary>can i break something by ending a process?</summary><p>Manette ends what is yours: your apps, and the processes of your session. What macOS keeps for itself can’t be ended, and Manette says so. An app you end loses what you had not saved in it, as when you force it to quit.</p></details>
+<details name="asked"><summary>why isn’t it on the App Store?</summary><p>Apple keeps the apps of its store from seeing and ending the others, which is all a task manager does.</p></details>
+<details name="asked"><summary>what does it run on?</summary><p>A Mac with an Apple chip (M1 or later) and macOS 15 or later.</p></details>
+</div>
+</section>
+
+</main>

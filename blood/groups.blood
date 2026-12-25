@@ -1,0 +1,341 @@
+/// The processes as the Apps tab shows them: each app with every process it runs (Chrome and its
+/// helpers are one line), the few processes of macOS worth a line of their own, and the rest in one
+/// line of background processes.
+namespace manette
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// An app in the Dock, with its helpers.
+    App
+    /// A process of macOS shown on its own.
+    System
+    /// Every other process, in one line.
+    Background
+}
+
+pub struct Group {
+    /// What the line is known by from one reading to the next: the bundle's path, `pid:N`, or
+    /// `background`.
+    key: str
+    name: str
+    kind: Kind
+    /// The bundle, for its icon.
+    bundle: Option<str> = .None
+    /// The process ended with the line: the app's own, or the process's.
+    pid: Option<i32> = .None
+    /// Heaviest first.
+    procs: Vec<Proc>
+    cpu: f64 = 0.0
+    memory: u64 = 0
+    power: f64 = 0.0
+    net: Option<f64> = .None
+}
+
+priv fn add(mut g: Group, move proc: Proc) {
+    g.cpu += proc.cpu
+    g.memory += proc.memory
+    g.power += proc.power
+    if proc.net is .Some(net) {
+        g.net = .Some((g.net ?? 0.0) + net)
+    }
+    // One line for all its processes gone since the last reading, whatever their coalition.
+    if proc.short_lived {
+        for line in mut g.procs {
+            if line.short_lived {
+                line.cpu += proc.cpu
+                line.power += proc.power
+                return
+            }
+        }
+    }
+    g.procs.push(proc)
+}
+
+/// How many processes it runs: not the line of those gone.
+pub fn Group.running(g: Group) -> u64 {
+    let count: u64 = 0
+    for proc in g.procs {
+        if !proc.short_lived {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Whether the user may end it: one of their own apps or processes. macOS keeps the others.
+pub fn Group.endable(g: Group) -> bool {
+    match g.kind {
+        .App => true
+        .System => g.procs.len() > 0 && g.procs[0].own && g.procs[0].pid != KERNEL_PID
+        .Background => false
+    }
+}
+
+/// Processes besides the app's own.
+pub fn Group.helpers(g: Group) -> u64 {
+    g.running().saturating_sub(1)
+}
+
+/// A process of macOS with a line of its own: always these two, which people look for.
+priv fn always_shown(name: str) -> bool {
+    name == "kernel_task" || name == "WindowServer"
+}
+
+/// Others get one while they keep the processor busy (share of the whole) or hold that much memory.
+priv const NOTABLE_CPU: f64 = 0.02
+priv const NOTABLE_MEMORY: u64 = 1_073_741_824
+priv const MAX_SYSTEM: u64 = 5
+
+pub struct Grouped {
+    apps: Vec<Group>
+    system: Vec<Group>
+    background: Group
+}
+
+pub fn Grouped.new() -> Grouped {
+    Grouped { apps: [], system: [], background: Group { key: "background", name: "", kind: .Background, procs: [] } }
+}
+
+/// What processes gone used, outside an app.
+@derive(Copy)
+priv struct Gone {
+    cpu: f64
+    power: f64
+}
+
+/// The lookups that tell which app a process belongs to.
+priv struct Owners {
+    /// The first app of each bundle, and each app by its pid: their places in `running`.
+    by_bundle: Map<str, u64>
+    by_pid: Map<i32, u64>
+    parents: Map<i32, i32>
+}
+
+pub fn group(procs: Vec<Proc>, running: Vec<RunningApp>) -> Grouped {
+    // An app opened twice is two lines: the second one's key has its pid.
+    let owners = Owners { by_bundle: Map.with_capacity(running.len()), by_pid: Map.with_capacity(running.len()), parents: Map.with_capacity(procs.len()) }
+    let apps: Vec<Group> = Vec.with_capacity(running.len())
+    for at in 0..running.len() {
+        let app = running[at]
+        let first = !owners.by_bundle.contains(app.bundle)
+        if first {
+            owners.by_bundle.insert(app.bundle.clone(), at)
+        }
+        let key = if first { app.bundle.clone() } else { "${app.bundle}#${app.pid}" }
+        apps.push(Group { key, name: app.name.clone(), kind: .App, bundle: .Some(app.bundle.clone()), pid: .Some(app.pid), procs: [] })
+        owners.by_pid.insert(app.pid, at)
+    }
+    let places: Map<i32, u64> = Map.with_capacity(procs.len())
+    for at in 0..procs.len() {
+        owners.parents.insert(procs[at].pid, procs[at].ppid)
+        places.insert(procs[at].pid, at)
+    }
+
+    let rest: Vec<Proc> = []
+    // What processes gone used, outside an app: by the process it is added to.
+    let gone: Map<i32, Gone> = []
+    for proc in procs {
+        // What processes gone used belongs where their coalition's first process does: a line of
+        // its own in an app; outside one, it is added to that process (a daemon stands for what it
+        // starts).
+        let app: Option<u64> = if proc.short_lived {
+            match places.lookup(proc.ppid) {
+                .Some(first) => owner(procs[first], owners)
+                .None => .None
+            }
+        } else {
+            owner(proc, owners)
+        }
+        if app is .Some(at) {
+            add(mut apps[at], proc.clone())
+        } else if proc.short_lived {
+            let so_far = gone.lookup(proc.ppid) ?? Gone { cpu: 0.0, power: 0.0 }
+            gone.insert(proc.ppid, Gone { cpu: so_far.cpu + proc.cpu, power: so_far.power + proc.power })
+        } else {
+            rest.push(proc.clone())
+        }
+    }
+    for proc in mut rest {
+        if gone.lookup(proc.pid) is .Some(used) {
+            proc.cpu += used.cpu
+            proc.power += used.power
+        }
+    }
+    apps.retain { app => !app.procs.is_empty() }
+    for app in mut apps {
+        // The app's own process first, then its helpers, heaviest first.
+        let main = app.pid ?? KERNEL_PID - 1
+        app.procs.sort_by { a, b => own_then_heaviest(a, b, main) }
+    }
+
+    rest.sort_by { a, b => heaviest(a, b) }
+    let grouped = Grouped.new()
+    for proc in move rest {
+        let notable = proc.cpu >= NOTABLE_CPU || proc.memory >= NOTABLE_MEMORY
+        if always_shown(proc.name) || (notable && grouped.system.len() < MAX_SYSTEM) {
+            let line = Group { key: "pid:${proc.pid}", name: proc.name.clone(), kind: .System, pid: .Some(proc.pid), procs: [] }
+            let kernel = proc.name == "kernel_task"
+            add(mut line, move proc)
+            // kernel_task first: it explains the others.
+            if kernel {
+                grouped.system.insert(0, move line) ?? ()
+            } else {
+                grouped.system.push(line)
+            }
+        } else {
+            add(mut grouped.background, move proc)
+        }
+    }
+    grouped.apps = apps
+    grouped
+}
+
+/// Heaviest first; of two as heavy, the one read first (the lower pid).
+priv fn heaviest(a: Proc, b: Proc) -> Ordering {
+    if a.cpu > b.cpu {
+        return .Less
+    }
+    if a.cpu < b.cpu {
+        return .Greater
+    }
+    a.pid.cmp(b.pid)
+}
+
+priv fn own_then_heaviest(a: Proc, b: Proc, main: i32) -> Ordering {
+    if a.pid == main && b.pid != main {
+        return .Less
+    }
+    if b.pid == main && a.pid != main {
+        return .Greater
+    }
+    heaviest(a, b)
+}
+
+/// The app a process belongs to: the one macOS holds responsible for it, the one whose bundle
+/// holds its executable (an app's helpers live inside it), or one of its parents (what a terminal
+/// or an editor started).
+priv fn owner(proc: Proc, owners: Owners) -> Option<u64> {
+    if owners.by_pid.lookup(proc.pid) is .Some(app) {
+        return .Some(app)
+    }
+    if proc.responsible is .Some(responsible) {
+        if owners.by_pid.lookup(responsible) is .Some(app) {
+            return .Some(app)
+        }
+    }
+    if outer_bundle(proc.path) is .Some(bundle) {
+        if owners.by_bundle.lookup(bundle) is .Some(app) {
+            return .Some(app)
+        }
+    }
+    let pid = proc.ppid
+    for _step in 0..32 {
+        if pid <= 1 {
+            return .None
+        }
+        if owners.by_pid.lookup(pid) is .Some(app) {
+            return .Some(app)
+        }
+        pid = owners.parents.lookup(pid)?
+    }
+    .None
+}
+
+/// `/Applications/Google Chrome.app` for anything inside it, helpers' own bundles included.
+priv fn outer_bundle(path: str) -> Option<str> {
+    let inside = try path.find(".app/")
+    if inside is .Ok(at) {
+        return .Some(path[0..at + 4].clone())
+    }
+    if path.ends_with(".app") { .Some(path.clone()) } else { .None }
+}
+
+priv fn a_proc(pid: i32, ppid: i32, path: str, cpu: f64) -> Proc {
+    Proc { pid, ppid, path: path.clone(), name: name_of(path), cpu, memory: 100 }
+}
+
+priv fn near(a: f64, b: f64) -> bool {
+    let apart = a - b
+    apart < 0.000001 && apart > -0.000001
+}
+
+test "helpers join their app" {
+    let running: Vec<RunningApp> = [RunningApp { pid: 10, bundle: "/Applications/Google Chrome.app", name: "Google Chrome" }]
+    let procs: Vec<Proc> = [
+        a_proc(10, 1, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", 0.1)
+        a_proc(11, 10, "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/1/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)", 0.2)
+        a_proc(12, 1, "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer", 0.01)
+        a_proc(13, 1, "/usr/libexec/logd", 0.001)
+        a_proc(14, 10, "/bin/zsh", 0.0)
+    ]
+    let grouped = group(procs, running)
+    assert grouped.apps.len() == 1
+    assert grouped.apps[0].procs.len() == 3
+    assert grouped.apps[0].procs[0].pid == 10
+    assert near(grouped.apps[0].cpu, 0.3)
+    assert grouped.system.len() == 1 && grouped.system[0].name == "WindowServer"
+    assert grouped.background.procs.len() == 1
+}
+
+test "XPC services join the app responsible" {
+    let running: Vec<RunningApp> = [RunningApp { pid: 20, bundle: "/Applications/Safari.app", name: "Safari" }]
+    let page = a_proc(21, 1, "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent", 0.1)
+    page.responsible = .Some(20)
+    let procs: Vec<Proc> = [a_proc(20, 1, "/Applications/Safari.app/Contents/MacOS/Safari", 0.0), page]
+    assert group(procs, running).apps[0].procs.len() == 2
+}
+
+priv fn gone_line(pid: i32, first: i32, cpu: f64) -> Proc {
+    Proc { pid, ppid: first, name: SHORT_LIVED, cpu, short_lived: true }
+}
+
+test "what processes gone used stays with their app" {
+    let running: Vec<RunningApp> = [RunningApp { pid: 30, bundle: "/Applications/Terminal.app", name: "Terminal" }]
+    // A build in a terminal, and a daemon that starts tools: each with processes gone.
+    let procs: Vec<Proc> = [
+        gone_line(-7, 30, 0.4)
+        gone_line(-8, 31, 0.1)
+        gone_line(-9, 40, 0.2)
+        a_proc(30, 1, "/Applications/Terminal.app/Contents/MacOS/Terminal", 0.01)
+        a_proc(31, 30, "/bin/zsh", 0.0)
+        a_proc(40, 1, "/usr/libexec/somed", 0.05)
+    ]
+    let grouped = group(procs, running)
+    assert grouped.apps[0].procs.len() == 3 && grouped.apps[0].running() == 2 && grouped.apps[0].helpers() == 1
+    assert near(grouped.apps[0].cpu, 0.51)
+    let gone_cpu: f64 = 0.0
+    for proc in grouped.apps[0].procs {
+        if proc.short_lived {
+            gone_cpu = proc.cpu
+        }
+    }
+    assert near(gone_cpu, 0.5)
+    let daemon = false
+    for line in grouped.system {
+        if line.name == "somed" && near(line.cpu, 0.25) && line.procs.len() == 1 {
+            daemon = true
+        }
+    }
+    assert daemon
+    for proc in grouped.background.procs {
+        assert !proc.short_lived
+    }
+}
+
+test "an app opened twice is two lines" {
+    let running: Vec<RunningApp> = [
+        RunningApp { pid: 50, bundle: "/Applications/Preview.app", name: "Preview" }
+        RunningApp { pid: 51, bundle: "/Applications/Preview.app", name: "Preview" }
+    ]
+    let binary = "/Applications/Preview.app/Contents/MacOS/Preview"
+    let procs: Vec<Proc> = [a_proc(50, 1, binary, 0.1), a_proc(51, 1, binary, 0.2)]
+    let grouped = group(procs, running)
+    assert grouped.apps.len() == 2
+    assert grouped.apps[0].key != grouped.apps[1].key
+    assert grouped.apps[0].key == "/Applications/Preview.app"
+}
+
+test "finds the outer bundle" {
+    assert outer_bundle("/Applications/A.app/Contents/Helpers/B.app/Contents/MacOS/B") == .Some("/Applications/A.app")
+    assert outer_bundle("/usr/libexec/logd") == .None
+}
